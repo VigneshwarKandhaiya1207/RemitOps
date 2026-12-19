@@ -66,3 +66,40 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = ["integration: needs the docker compose services"]
 addopts = "-m 'not integration'"
+
+# Architecture rules, checked by `uv run lint-imports` locally and in CI.
+[tool.importlinter]
+root_package = "remitops"
+
+[[tool.importlinter.contracts]]
+name = "core is the bottom layer"
+type = "forbidden"
+source_modules = ["remitops.core"]
+forbidden_modules = [
+  "remitops.identity", "remitops.harness", "remitops.knowledge", "remitops.agents",
+  "remitops.actions", "remitops.audit", "remitops.api", "remitops.workers",
+]
+
+[[tool.importlinter.contracts]]
+name = "harness depends only on core and identity"
+type = "forbidden"
+source_modules = ["remitops.harness"]
+forbidden_modules = [
+  "remitops.knowledge", "remitops.agents", "remitops.actions",
+  "remitops.audit", "remitops.api", "remitops.workers",
+]
+
+[[tool.importlinter.contracts]]
+name = "agents can never reach actions or the composition roots"
+type = "forbidden"
+source_modules = ["remitops.agents"]
+forbidden_modules = ["remitops.actions", "remitops.api", "remitops.workers"]
+
+[[tool.importlinter.contracts]]
+name = "only the composition roots import api and workers"
+type = "forbidden"
+source_modules = [
+  "remitops.core", "remitops.identity", "remitops.harness", "remitops.knowledge",
+  "remitops.agents", "remitops.actions", "remitops.audit",
+]
+forbidden_modules = ["remitops.api", "remitops.workers"]
