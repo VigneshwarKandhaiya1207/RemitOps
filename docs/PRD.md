@@ -80,6 +80,7 @@ The source of truth is the version-controlled `policy.yaml`. This table is its i
 | Chat with incidents | Y | Y | Y | Y | Y | - |
 | Propose low / medium actions | - | Y | Y | - | - | - |
 | Propose high actions | - | - | own svc | - | - | - |
+| Approve low (where the autonomy ceiling requires it) | - | - | own svc | Y | - | - |
 | Approve medium | - | - | own svc | Y | - | - |
 | Approve high | - | - | - | Y | - | - |
 | Audit log and agent traces | - | - | - | - | Y | Y |
