@@ -399,9 +399,11 @@ An extracted entity's name is shown to the model only if at least one of its `so
 
 ## 8. Database
 
-**Driver and pooling.** SQLAlchemy 2 async with psycopg 3. The app uses Neon's pooled endpoint; migrations use the direct endpoint. Every unit of work is one transaction.
+**Host and pooling.** Supabase Postgres with pgvector (ADR-0003). SQLAlchemy 2 async with psycopg 3. The app connects as `remitops_app` through Supavisor's transaction pooler (port 6543, login `remitops_app.<project-ref>`), which does not support prepared statements, so the engine sets `prepare_threshold=None`. Migrations connect as `remitops_migrator` through the session pooler or the direct connection. Every unit of work is one transaction. Local development and CI use a `pgvector/pgvector` container instead.
 
-**Roles.** `remitops_migrator` owns the schema and runs Alembic. `remitops_app` has only the grants it needs: no DDL, no UPDATE or DELETE on `audit_log`, and it is not the table owner, so RLS always applies to it (`FORCE ROW LEVEL SECURITY` is also set).
+**Schema.** Every RemitOps object lives in the `remitops` schema; nothing is created in `public`. Both roles use `search_path = remitops`. The baseline migration revokes all privileges on the schema from `PUBLIC`, `anon`, `authenticated` and `service_role`, and alters default privileges so future objects are not granted to them. The schema is never added to Supabase's exposed schemas, and the project's Data API is switched off.
+
+**Roles.** `remitops_migrator` owns the `remitops` schema and runs Alembic. `remitops_app` has only the grants it needs: no DDL, no UPDATE or DELETE on `audit_log`, and it is not the table owner, so RLS always applies to it (`FORCE ROW LEVEL SECURITY` is also set).
 
 **RLS context.** At the start of each transaction:
 
@@ -437,7 +439,7 @@ Similar policies cover incidents (team of the service), conversations and messag
 - `corpus_generation_bump`: a statement-level `AFTER INSERT OR UPDATE OR DELETE` trigger on `documents`, `chunks`, `document_acl`, `embedding_models` and each `embeddings_<model>` table runs `UPDATE corpus_state SET generation = generation + 1`. It is a trigger rather than application code so that no write path can forget it. The row lock serialises concurrent ingestion writers until commit; ingestion runs on the low-concurrency `bulk` queue, and readers are never blocked (MVCC).
 - `audit_log_chain`: under an advisory lock, sets `prev_hash` to the last row's `hash` and computes `hash = sha256(prev_hash || canonical_json(row))`. The verifier recomputes the chain from the start.
 
-**Migrations.** Alembic, one revision per change, never edited after merge. CI creates a Neon branch, runs `alembic upgrade head`, runs integration tests, then deletes the branch. Local tests use a `pgvector/pgvector` container so they don't depend on the network.
+**Migrations.** Alembic, one revision per change, never edited after merge. CI starts a fresh `pgvector/pgvector` container per run, creates the Supabase API roles (`anon`, `authenticated`, `service_role`) in it, runs `alembic upgrade head` and the integration tests. Local tests use the same container, so neither depends on the network or a Supabase project.
 
 ## 9. Incident workflow
 
@@ -477,7 +479,7 @@ triage → gather_evidence → evidence_gate ─(insufficient)→ escalate → E
 - `investigate`: a `create_agent` ReAct subgraph with the harness middleware stack, within the budget.
 - `validate_findings`, `action_policy`, `execute`, `verify`: plain code with no model call.
 - `await_approval`: calls LangGraph `interrupt()` with the approval payload. The approval API resumes the run with `Command(resume=...)` on the same `thread_id`.
-- Checkpointer: `AsyncPostgresSaver` on the same Neon database, using its own tables.
+- Checkpointer: `AsyncPostgresSaver` on the same database, with its tables in the `remitops` schema.
 
 ### 9.3 Actions
 
@@ -563,7 +565,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 | Level | Scope | Tooling |
 |---|---|---|
 | Unit | Policy decisions (table-driven, every role × capability × scope), guardrails, chunking, RRF, hash chain, cache key construction | pytest, Hypothesis for property tests on policy invariants |
-| Integration | Graph projection and rebuild, Cypher templates against a real Neo4j, traversal limited to the allowed set; cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
+| Integration | Supabase API roles (`anon`, `authenticated`) cannot see or read any table in the `remitops` schema; graph projection and rebuild, Cypher templates against a real Neo4j, traversal limited to the allowed set; cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services; a pgvector container in CI |
 | Contract | RemitOps ↔ simulator HTTP contracts | Pydantic schemas shared through generated OpenAPI clients |
 | End to end | Each role's user stories in the browser | Playwright |
 | Evaluation | PRD §8 suites | `eval/` runner, recorded model responses for CI |
@@ -572,7 +574,7 @@ Recorded responses: the model gateway can run in `record` or `replay` mode, keye
 
 ## 17. Local environment
 
-`docker compose up` starts Traefik, Neo4j, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Neon is reached by URL. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
+`docker compose up` starts Traefik, Neo4j, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Supabase is reached by URL; without one, the local pgvector container is used. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
 
 Everything is served on `https://remitops.localhost` through Traefik with a local certificate, so Secure cookies and SameSite rules behave as they would in a real deployment.
 
@@ -591,8 +593,9 @@ To be written in `docs/adr/` during Phase 0 and 1:
 9. Simulator as an external system over HTTP
 10. Recorded model responses for CI evaluation
 11. Ontology-guided GraphRAG with Neo4j as an index, not an authority (written early as ADR-0002)
+12. Supabase Postgres with RemitOps data in a dedicated schema the Data API cannot reach (written early as ADR-0003)
 
 ## 19. Open items
 
-- Choice of Hugging Face embedding model (a small sentence-transformers model run locally, or the Inference API). Decided in Phase 2, based on dimensions and Neon storage.
+- Choice of Hugging Face embedding model (a small sentence-transformers model run locally, or the Inference API). Decided in Phase 2, based on dimensions and database storage.
 - Exact injection-pattern set. Seeded from public prompt-injection datasets with compatible licences, recorded in `SOURCES.md`.

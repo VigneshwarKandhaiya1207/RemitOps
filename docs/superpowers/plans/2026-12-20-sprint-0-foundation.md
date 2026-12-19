@@ -433,8 +433,8 @@ Expected: 6 passed.
 REMITOPS_ENV=local
 REMITOPS_LOG_LEVEL=INFO
 
-# Local pgvector from infra/compose.yaml. For Neon, use the pooled URL for APP_URL
-# and the direct URL for MIGRATOR_URL, both with the postgresql+psycopg:// scheme.
+# Local pgvector from infra/compose.yaml. For Supabase, use the transaction pooler (port 6543)
+# for APP_URL and the session pooler for MIGRATOR_URL, both with the postgresql+psycopg:// scheme.
 REMITOPS_DB__APP_URL=postgresql+psycopg://postgres:postgres@localhost:5433/remitops
 REMITOPS_DB__MIGRATOR_URL=postgresql+psycopg://postgres:postgres@localhost:5433/remitops
 
@@ -707,7 +707,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'remitops.core.db'`.
 """Async SQLAlchemy engine.
 
 prepare_threshold=None turns off psycopg server-side prepared statements, which are not safe
-behind a transaction-pooling connection pooler such as Neon's pooled endpoint. The statement
+behind a transaction-pooling connection pooler such as Supabase's transaction pooler. The statement
 timeout is applied per transaction with SET LOCAL (Sprint 2), because poolers reject the
 `options` startup parameter.
 """

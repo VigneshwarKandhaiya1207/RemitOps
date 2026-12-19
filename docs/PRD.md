@@ -169,6 +169,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTHZ-7 | Identity travels in LangGraph state and request context, never in the prompt. | P0 |
 | AUTHZ-8 | The application connects as a non-owner database role (`remitops_app`) so RLS cannot be bypassed. Migrations run as a separate role (`remitops_migrator`). | P0 |
 | AUTHZ-9 | Policy changes are reloaded without a restart and take effect on the next model call. | P1 |
+| AUTHZ-10 | RemitOps data is unreachable through the hosting platform's own APIs. All objects live in a dedicated `remitops` schema with no grants to Supabase's `anon`, `authenticated` or `service_role` roles, the schema is not exposed to the Data API, and a test proves the `anon` role can read nothing (ADR-0003). | P0 |
 
 ### 7.3 Guardrails (GRD)
 
@@ -269,7 +270,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | AUD-2 | A verification command and API recompute the chain and report the first broken link, if any. | P0 |
 | AUD-3 | `tool_calls` records every tool call, allowed and denied, with the policy decision and version. | P0 |
 | AUD-4 | `llm_calls` records every model call: provider, model, tier, tokens, latency, cost, prompt version, provider prompt-cache hit. | P0 |
-| AUD-5 | Schema changes are Alembic migrations. CI creates a fresh Neon branch per run and applies all migrations to it. | P0 |
+| AUD-5 | Schema changes are Alembic migrations. CI applies all migrations to a fresh database on every run. | P0 |
 | AUD-6 | The data model follows the approved Section 3 design: principals, services and ownership, sources, documents, ACLs, chunks, embeddings per model, incidents and events, agent runs, findings, proposed actions, approvals, executions, conversations, audit, policy versions, tool and LLM call ledgers, evaluation runs and results, and LangGraph checkpoints. | P0 |
 
 ### 7.11 Observability and cost (OBS)
@@ -358,7 +359,7 @@ Leak checks inspect the recorded model requests and database ledgers directly. T
 | **Reliability** | Celery with `acks_late` and `reject_on_worker_lost`. Priority queues: urgent, normal, bulk. A periodic reaper re-queues stale runs. Core Redis uses `noeviction` and AOF persistence. Cache Redis uses `allkeys-lru`. |
 | **Performance targets** | To be measured, not assumed. Initial targets: p95 API latency under 300 ms for non-LLM routes, first chat token under 3 s, alert to proposed action under 90 s for a sev1 scenario. |
 | **Privacy** | Redaction before embedding and before any model call. No prompt content in telemetry by default. |
-| **Portability** | One `docker compose up` brings up the full local stack except Neon, which is a cloud database configured by URL. |
+| **Portability** | One `docker compose up` brings up the full local stack except the hosted Supabase database, which is configured by URL. Without one, a local pgvector container is used. |
 | **Code quality** | Ruff, mypy in strict mode for application code, pytest with coverage reported, pre-commit hooks. |
 | **Documentation** | README with architecture, quick start and evaluation results. Architecture decision records in `docs/adr/`. Diagrams in `docs/architecture/`. |
 | **Licensing** | Repository under an open-source licence. All third-party content attributed in `SOURCES.md`. |
@@ -383,7 +384,7 @@ Built in phases over roughly 2 to 3 weeks. **Every phase ends with a review gate
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Neo4j, Keycloak with its Postgres, Traefik, OTel Collector, Prometheus, Tempo, Loki, Grafana), Neon connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Grafana. |
+| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Neo4j, Keycloak with its Postgres, Traefik, OTel Collector, Prometheus, Tempo, Loki, Grafana), Supabase connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Grafana. |
 | **1. Identity and policy** | Keycloak realm as code, BFF login, refresh, logout and back-channel logout, Redis sessions, CSRF, route-level RBAC, policy engine with `policy.yaml`, hash-chained audit log. | All AUTH and AUTHZ-1/2 tests pass. Revocation test passes. Audit chain verifies. |
 | **2. Data and knowledge** | Full schema with RLS, ingestion workers with priority queues and Flower, licensed source fetchers, chunking, redaction, pluggable embeddings, hybrid search, evidence gate, ACL-aware caching, ontology and ontology-guided extraction, graph projection, GraphRAG retrieval. | Retrieval under RLS returns only permitted chunks. First retrieval and abstention numbers recorded. |
 | **3. Simulator and incidents** | Ops simulator (CMDB, topology, metrics, logs, changes, actions, seeded scenarios), signed alert webhook, incident creation and dedupe. | A seeded scenario produces a signed alert and an incident, end to end. |
@@ -400,7 +401,7 @@ Observability wiring and leak tests grow from Phase 0 onwards. Phase 7 completes
 |---|---|---|
 | Scope is large for 2 to 3 weeks | Phases slip | P0/P1 split. P1 items move out first. Each phase is usable on its own. |
 | Free-tier rate limits on model providers | Slow or flaky evaluation runs | Provider rate limiting, response caching, recorded responses for CI, fallback tier. |
-| Neon free-tier limits | Storage or compute caps | Keep the corpus modest. One embeddings table per active model only. Branches deleted after CI. |
+| Supabase free-plan limits | Storage caps; projects pause after about a week without activity | Keep the corpus modest. One embeddings table per active model only. CI uses a container, so pausing never affects it; restore the demo project before a demo. |
 | Keycloak configuration complexity | Lost time in Phase 1 | Realm as code from day one, scripted import, integration tests for every flow. |
 | Synthetic scenarios bias the evaluation | Inflated action accuracy | Scenarios defined before tuning prompts. Held-out scenario set. Report the limitation in the README. |
 | Extraction quality and cost | Noisy graph, provider spend | Ontology constrains types; deterministic validator; extraction runs once per document version and is stored, so rebuilds cost nothing. The ablation measures whether the graph helps. |

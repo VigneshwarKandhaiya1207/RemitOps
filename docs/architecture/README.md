@@ -15,7 +15,7 @@ The editable source of every diagram lives in Lucidchart. The PNGs in this folde
 
 Flow B and the data model are exported in two parts each because the full diagram is larger than Lucid's PNG export limit.
 
-**Pending diagram updates.** Two changes from 2026-12-20 are in the PRD and design spec but not yet drawn: the Redis cache box on diagram 1 should read "embeddings + retrieval chunk IDs only; keys include corpus generation, model and ACL fingerprint; no answers cached" (design spec §7.1), the data tier on diagram 1 needs a Neo4j box (ontology-guided knowledge graph, a projection of Postgres holding IDs only; see design spec §7.2 and ADR-0002); and the permission table on diagram 3 needs the row "Approve low (where the autonomy ceiling requires it)". The text documents are authoritative until the diagrams are redrawn.
+**Pending diagram updates.** These changes from 2026-12-20 are in the PRD and design spec but not yet drawn: the Redis cache box on diagram 1 should read "embeddings + retrieval chunk IDs only; keys include corpus generation, model and ACL fingerprint; no answers cached" (design spec §7.1), the data tier on diagram 1 should show Supabase Postgres (schema `remitops`, Data API off; ADR-0003) instead of Neon, and needs a Neo4j box (ontology-guided knowledge graph, a projection of Postgres holding IDs only; see design spec §7.2 and ADR-0002); and the permission table on diagram 3 needs the row "Approve low (where the autonomy ceiling requires it)". The text documents are authoritative until the diagrams are redrawn.
 
 ## System architecture
 

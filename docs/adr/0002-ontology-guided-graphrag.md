@@ -37,7 +37,7 @@ Neo4j Community (2026.x) supports Cypher 25 and native vector search, but has **
 ## Alternatives considered
 
 - **Recursive SQL over a dependency table, no graph database:** simpler, but weaker for multi-hop knowledge over extracted entities, and less representative of how knowledge graphs are built in practice.
-- **Apache AGE (graph inside Postgres):** would inherit RLS, but Neon does not support the extension.
+- **Apache AGE (graph inside Postgres):** would inherit RLS, but we found no support for the extension on Supabase's hosted platform.
 - **Schema-free or model-inferred extraction:** the graph's shape would depend on the model and on whatever documents say, including planted content.
 - **Text-to-Cypher retrieval:** a direct injection path into the database.
 - **Community summaries:** model-written text that mixes content from documents with different access lists, so no single access list is correct for it.
