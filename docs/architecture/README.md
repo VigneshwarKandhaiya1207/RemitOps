@@ -14,6 +14,8 @@ The editable source of every diagram lives in Lucidchart. The PNGs in this folde
 
 Flow B is exported in two parts because the full diagram is larger than Lucid's PNG export limit.
 
+**Pending diagram updates.** Two changes from 2026-12-20 are in the PRD and design spec but not yet drawn: the Redis cache box on diagram 1 should read "embeddings + retrieval chunk IDs only; keys include corpus generation, model and ACL fingerprint; no answers cached" (design spec §7.1), and the permission table on diagram 3 needs the row "Approve low (where the autonomy ceiling requires it)". The text documents are authoritative until the diagrams are redrawn.
+
 ## System architecture
 
 ![System architecture](01-system-architecture.png)

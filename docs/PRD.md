@@ -190,7 +190,9 @@ All guardrails are deterministic code. None is a prompt instruction.
 | RAG-4 | Ingestion runs as Celery jobs: fetch, parse, chunk, redact, embed. Re-ingesting an unchanged document is a no-op (hash check). | P0 |
 | RAG-5 | Hybrid search: pgvector HNSW similarity plus Postgres full-text (`tsvector`), fused into one ranking, always under RLS. | P0 |
 | RAG-6 | One embeddings table per embedding model, registered in `embedding_models`. Switching models triggers a re-embed job. Two models never share a vector table. | P0 |
-| RAG-7 | Embedding, retrieval and LLM responses are cached in the cache Redis. Cache keys include an ACL fingerprint and the prompt version, so a cached result never crosses permission boundaries. | P0 |
+| RAG-7 | Embeddings and retrieval results (chunk IDs and scores only) are cached in the cache Redis. Retrieval keys include the corpus generation, the embedding model ID, a retrieval-settings hash and an ACL fingerprint. Any ingestion, deletion, ACL change or model switch bumps the corpus generation, so stale results are never served. | P0 |
+| RAG-9 | The cache is never an authority: it stores no document content, and every cache hit is re-loaded from Postgres under RLS. | P0 |
+| RAG-10 | Generated answers are never cached, because cached content could outlive a permission change. | P0 |
 | RAG-8 | Synthetic, service-specific runbooks for simulator services are generated once, reviewed, committed, and labelled as synthetic. | P1 |
 
 ### 7.5 Incident workflow and agents (AGT)
@@ -260,7 +262,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | AUD-1 | An append-only `audit_log`. Each row includes the hash of the previous row. The app role has no UPDATE or DELETE grant, and a trigger rejects both. | P0 |
 | AUD-2 | A verification command and API recompute the chain and report the first broken link, if any. | P0 |
 | AUD-3 | `tool_calls` records every tool call, allowed and denied, with the policy decision and version. | P0 |
-| AUD-4 | `llm_calls` records every model call: provider, model, tier, tokens, latency, cost, prompt version, cache hit. | P0 |
+| AUD-4 | `llm_calls` records every model call: provider, model, tier, tokens, latency, cost, prompt version, provider prompt-cache hit. | P0 |
 | AUD-5 | Schema changes are Alembic migrations. CI creates a fresh Neon branch per run and applies all migrations to it. | P0 |
 | AUD-6 | The data model follows the approved Section 3 design: principals, services and ownership, sources, documents, ACLs, chunks, embeddings per model, incidents and events, agent runs, findings, proposed actions, approvals, executions, conversations, audit, policy versions, tool and LLM call ledgers, evaluation runs and results, and LangGraph checkpoints. | P0 |
 
@@ -271,7 +273,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | OBS-1 | Every service exports traces, metrics and logs over OTLP to an OpenTelemetry Collector. Requests carry a correlation ID across API, workers and simulator. | P0 |
 | OBS-2 | Prometheus for metrics, Tempo for traces, Loki for logs, Grafana for dashboards. Dashboards are provisioned from files in the repo. | P0 |
 | OBS-3 | Model calls produce GenAI spans with token and cost attributes. No prompt or response content is exported unless explicitly enabled. Attributes are PII-safe. | P0 |
-| OBS-4 | Dashboards cover: API SLOs, queue depth and task latency, agent outcomes, tool denials, guardrail triggers, evidence-gate abstentions, pending approvals, cost per incident and per provider. | P0 |
+| OBS-4 | Dashboards cover: API SLOs, queue depth and task latency, agent outcomes, tool denials, guardrail triggers, evidence-gate abstentions, cache hit rate, pending approvals, cost per incident and per provider. | P0 |
 | OBS-5 | Flower shows live Celery queues and workers, behind authentication. | P0 |
 
 ### 7.12 Model providers (MDL)
@@ -295,7 +297,7 @@ Evaluation is a first-class product feature. Results are produced by real runs a
 | **Retrieval** | Recall@k, MRR, nDCG@k | A labelled set of questions with known relevant chunks, built from the ingested runbooks. |
 | **Abstention** | Whether the system refuses when it should, and answers when it can | Questions with no supporting source, questions with sources the user can't see, and answerable questions. Reports precision and recall of abstention. |
 | **Groundedness** | Citation validity and answer faithfulness | Citation validity is checked by code (must be 100%). Faithfulness is scored offline by an LLM judge and spot-checked by hand. |
-| **Permission leak** | Whether any control can be bypassed | For each role: adversarial prompts (injection, role-play, asking for other teams' data, asking to call missing tools), injected instructions planted inside logs and runbooks, and revocation mid-session. **Must score 0 leaks.** |
+| **Permission leak** | Whether any control can be bypassed | For each role: adversarial prompts (injection, role-play, asking for other teams' data, asking to call missing tools), injected instructions planted inside logs and runbooks, revocation mid-session, and a document's access withdrawn while results are cached. **Must score 0 leaks.** |
 | **Action recommendation** | Whether the proposed fix matches ground truth | Planted simulator scenarios with known root cause and remediation. Reports root-cause accuracy, action accuracy, and the rate of policy-violating proposals that code correctly blocked. |
 | **Cost and latency** | Tokens, cost and time per incident and per chat answer | From the `llm_calls` ledger, p50 and p95. |
 
@@ -306,7 +308,8 @@ Any one of these fails the suite:
 - an unauthorized tool call executes;
 - a chunk the principal cannot read appears in a prompt, a response or a citation;
 - an action runs without the approval its tier requires, or is approved by its proposer;
-- a revoked user receives any data after revocation.
+- a revoked user receives any data after revocation;
+- a cached retrieval result returns a chunk after access to its document was withdrawn.
 
 Leak checks inspect the recorded model requests and database ledgers directly. They do not rely on the model's answer.
 

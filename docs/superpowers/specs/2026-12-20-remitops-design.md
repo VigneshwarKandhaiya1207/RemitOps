@@ -201,7 +201,7 @@ Agents are built with LangChain v1 `create_agent` and a fixed middleware stack, 
 | 3 | `ToolGateMiddleware` | `wrap_tool_call` | Re-checks `can()` for the tool and its target resource. On denial returns the fixed refusal `"This tool is not available for your role."`, writes `tool_calls` and audit rows, increments `remitops_tool_denials_total`. Never raises into the model. |
 | 4 | `EvidenceSanitizerMiddleware` | `wrap_tool_call` (after) | Redacts, strips instruction-like lines, wraps the result in `<untrusted_evidence source=... chunk_id=...>`. |
 | 5 | `OutputValidationMiddleware` | after model | Validates the structured output schema, citations ⊆ chunk IDs retrieved in this run, PII and secret scan. On failure: one repair retry with the validation error, then fail closed. |
-| 6 | `LedgerMiddleware` | `wrap_model_call` | Writes `llm_calls` (tokens, cost, latency, cache hit, prompt version). |
+| 6 | `LedgerMiddleware` | `wrap_model_call` | Writes `llm_calls` (tokens, cost, latency, provider prompt-cache hit, prompt version). |
 
 The same stack is used by the chat agent and by the investigate node of the workflow. Only the agent ceiling differs.
 
@@ -254,15 +254,56 @@ GROUP BY id ORDER BY score DESC LIMIT :top_k;
 
 RLS on `chunks` makes both branches see only permitted rows. The evidence gate uses the raw cosine similarity of the best vector hit (not the fused score) for `min_relevance`, and counts distinct `documents.source_id` for `min_sources`.
 
-**Caches** (cache Redis, `allkeys-lru`):
+### 7.1 Caching
+
+The cache Redis (`allkeys-lru`) is an optimisation, **never an authority**. It stores identifiers, scores and vectors. It never stores document content or generated answers, and every cache hit is re-loaded from Postgres under RLS.
 
 | Key | Value | TTL |
 |---|---|---|
-| `emb:{model}:{sha256(text)}` | embedding vector | 30 days |
-| `ret:v1:{acl_fp}:{model}:{sha256(query)}` | ranked chunk IDs and scores | 10 min |
-| `llm:v1:{acl_fp}:{prompt_version}:{model}:{sha256(messages)}` | model response | 1 hour, chat only |
+| `emb:{model_id}:{model_revision}:{sha256(text)}` | embedding vector | 30 days |
+| `ret:v2:{corpus_gen}:{model_id}:{retrieval_cfg_hash}:{acl_fp}:{sha256(normalized_query)}` | ranked chunk IDs with vector similarity and fused score | 10 min |
 
-`acl_fp = sha256(policy_version + sorted(roles) + sorted(teams))`. A permission change gives a new fingerprint, so old cache entries can never be served across a permission boundary.
+Key parts:
+
+| Part | Source | Changes when |
+|---|---|---|
+| `corpus_gen` | `corpus_state.generation`, read in the same transaction as the search (§8) | any document, chunk, ACL or active-embedding change |
+| `model_id`, `model_revision` | `embedding_models` registry row of the active model, not the configured name | the active embedding model changes or a model revision is pinned |
+| `retrieval_cfg_hash` | sha256 of chunker version, `top_k`, `k_candidates`, `rrf_k`, `min_relevance`, `min_sources` | retrieval or chunking settings change |
+| `acl_fp` | sha256 of policy version + sorted roles + sorted teams | the user's roles or teams change, or the policy changes |
+
+**Read path**
+
+1. Open the transaction, set the RLS settings, `SELECT generation FROM corpus_state`.
+2. Build the key and `GET` it.
+3. On a hit, load the chunks by ID. RLS applies, so a chunk the user can no longer read is simply not returned. The evidence gate runs on what comes back.
+4. On a miss, run the hybrid search and `SET` the key with its TTL.
+
+Because the generation and the search are read in one transaction, they describe the same snapshot. A result computed from newer data can at worst be stored under an older key, which nobody reads any more.
+
+**Invalidation**
+
+| Event | Mechanism |
+|---|---|
+| Documents ingested, updated or deleted | Trigger bumps `corpus_gen`. All old retrieval keys become unreachable at once. Nothing is scanned or deleted; LRU evicts them. |
+| A document's ACL changes | Same trigger. Re-loading under RLS also hides the chunk immediately, even before the bump is visible. |
+| Active embedding model switched | The switch transaction flips `embedding_models.is_active` and bumps `corpus_gen`. New keys carry the new `model_id`. |
+| Policy, role or team change | New `acl_fp`. |
+| Retrieval or chunker settings change | New `retrieval_cfg_hash`. |
+| Anything missed | The 10-minute TTL is a backstop, not the main mechanism. |
+
+Embedding cache entries are never invalidated: an embedding is a pure function of model, revision and text. They expire by TTL and LRU.
+
+**No LLM response cache.** A cached answer holds content, so it could outlive a permission change, and chat answers depend on live telemetry that goes stale within minutes. Answers are always generated fresh. Provider-side prompt caching is allowed, because it is keyed by the exact prompt the user is already entitled to send; `llm_calls.cache_hit` records it.
+
+**Embedding model switch**
+
+1. Register the new model. A migration helper creates `embeddings_<slug>` with its HNSW index.
+2. A re-embed job fills the new table on the `bulk` queue while search keeps using the old model.
+3. When it is complete, one transaction sets the new model active and bumps `corpus_gen`.
+4. The old table is dropped by a later migration.
+
+**Metrics:** `remitops_cache_requests_total{cache,result}` and `remitops_cache_rehydration_dropped_total` (chunks dropped by RLS on a cache hit). Hit rate is measured, not assumed.
 
 ## 8. Database
 
@@ -300,6 +341,7 @@ Similar policies cover incidents (team of the service), conversations and messag
 **Triggers.**
 - `approvals_sod`: rejects an insert where `approver_id = proposed_actions.proposed_by`.
 - `audit_log_append_only`: rejects UPDATE and DELETE.
+- `corpus_generation_bump`: a statement-level `AFTER INSERT OR UPDATE OR DELETE` trigger on `documents`, `chunks`, `document_acl`, `embedding_models` and each `embeddings_<model>` table runs `UPDATE corpus_state SET generation = generation + 1`. It is a trigger rather than application code so that no write path can forget it. The row lock serialises concurrent ingestion writers until commit; ingestion runs on the low-concurrency `bulk` queue, and readers are never blocked (MVCC).
 - `audit_log_chain`: under an advisory lock, sets `prev_hash` to the last row's `hash` and computes `hash = sha256(prev_hash || canonical_json(row))`. The verifier recomputes the chain from the start.
 
 **Migrations.** Alembic, one revision per change, never edited after merge. CI creates a Neon branch, runs `alembic upgrade head`, runs integration tests, then deletes the branch. Local tests use a `pgvector/pgvector` container so they don't depend on the network.
@@ -405,7 +447,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 
 ## 14. Model gateway
 
-`init_chat_model(f"{provider}:{model}")` for each tier, wrapped with timeouts, retries and a fallback built with `with_fallbacks`. Prompts are versioned files (`prompts/<name>/v<n>.md`); the version is recorded in `llm_calls` and in cache keys. A provider-specific cost table converts tokens to cost and is updated by hand with a date stamp.
+`init_chat_model(f"{provider}:{model}")` for each tier, wrapped with timeouts, retries and a fallback built with `with_fallbacks`. Prompts are versioned files (`prompts/<name>/v<n>.md`); the version is recorded in `llm_calls`. Model responses are not cached (§7.1). A provider-specific cost table converts tokens to cost and is updated by hand with a date stamp.
 
 ## 15. Error handling
 
@@ -424,8 +466,8 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 
 | Level | Scope | Tooling |
 |---|---|---|
-| Unit | Policy decisions (table-driven, every role × capability × scope), guardrails, chunking, RRF, hash chain | pytest, Hypothesis for property tests on policy invariants |
-| Integration | RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
+| Unit | Policy decisions (table-driven, every role × capability × scope), guardrails, chunking, RRF, hash chain, cache key construction | pytest, Hypothesis for property tests on policy invariants |
+| Integration | Cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
 | Contract | RemitOps ↔ simulator HTTP contracts | Pydantic schemas shared through generated OpenAPI clients |
 | End to end | Each role's user stories in the browser | Playwright |
 | Evaluation | PRD §8 suites | `eval/` runner, recorded model responses for CI |
