@@ -1,0 +1,459 @@
+# RemitOps: Technical Design
+
+| | |
+|---|---|
+| **Status** | Draft for review |
+| **Date** | 2026-12-20 |
+| **Requirements** | [PRD](../../PRD.md). Requirement IDs (AUTH-1, AUTHZ-3, ...) refer to it. |
+| **Diagrams** | [docs/architecture](../../architecture/README.md) |
+
+This document describes how RemitOps is built. The PRD says what it must do and why. Where the two disagree, the PRD wins and this document is corrected.
+
+---
+
+## 1. Design principles
+
+1. **LLM proposes, code decides.** No permission, guardrail or approval decision depends on model output. The model's output is data that code validates.
+2. **Deny by default.** A capability, tool or action not granted explicitly in `policy.yaml` is denied. An unknown role grants nothing.
+3. **Enforce at every layer.** API, tool visibility, tool execution and data each enforce independently. A bug in one layer must not open a hole.
+4. **Pure decision functions.** Policy and guardrail checks are pure functions of their inputs, so they are cheap to unit test exhaustively.
+5. **Identity is context, never content.** The principal travels in request context and graph state. It is never written into a prompt where the model could change it.
+6. **Measure, don't claim.** Every control has a test in the evaluation suite.
+
+## 2. Repository layout
+
+One Python package with enforced internal boundaries, plus a separate simulator and a web app.
+
+```
+remitops/
+├── src/remitops/
+│   ├── core/          settings, logging, telemetry, db engine, redis clients, errors
+│   ├── identity/      OIDC client, BFF session store, CSRF, principal model
+│   ├── harness/       policy engine, tool registry, middleware, guardrails, budgets
+│   ├── knowledge/     source fetchers, parsing, chunking, redaction, embeddings, retrieval
+│   ├── agents/        LangGraph workflow, chat agent, tools, prompts, model gateway
+│   ├── actions/       action policy glue, executor, simulator client
+│   ├── audit/         hash-chained audit writer and verifier
+│   ├── api/           FastAPI app: routers, dependencies, SSE
+│   └── workers/       Celery app, task definitions, beat schedule
+├── simulator/         separate package and service: CMDB, telemetry, actions, scenarios
+├── web/               React + TypeScript + Tailwind SPA
+├── policy/policy.yaml
+├── migrations/        Alembic
+├── infra/             compose files, keycloak realm, traefik, otel collector, grafana provisioning
+├── eval/              datasets, suites, runner, committed reports
+├── tests/             unit, integration, e2e (Playwright)
+└── docs/              PRD, ADRs, architecture, specs, plans
+```
+
+**Boundary rules**, enforced in CI with `import-linter`:
+- `harness` imports only `core` and `identity`. It never imports `agents`, so enforcement can't depend on agent code.
+- `agents` may import `harness`, `knowledge` and `core`, never `actions.executor`. The model's code path physically cannot reach the executor.
+- `api` and `workers` are composition roots: they wire the other packages together.
+- `simulator` shares no code with `src/remitops`. It talks to RemitOps only over HTTP, like a real external system.
+
+Tooling: `uv` for dependencies and locking, Python 3.12, Ruff, mypy in strict mode, pytest, pre-commit.
+
+## 3. Configuration
+
+`pydantic-settings`, one root `Settings` object built from nested models, validated at process start. Startup fails if anything required is missing or invalid.
+
+```python
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="REMITOPS_", env_nested_delimiter="__")
+    env: Literal["local", "ci", "demo"]
+    db: DatabaseSettings          # app_url (pooled), migrator_url (direct), pool sizes, statement timeout
+    redis: RedisSettings          # core_url, cache_url
+    oidc: OidcSettings            # issuer, client_id, client_secret: SecretStr, redirect_uri
+    session: SessionSettings      # idle_minutes=30, absolute_hours=8, refresh_skew_seconds=60
+    models: ModelSettings         # small/strong/fallback: provider + model, timeouts, retries
+    embeddings: EmbeddingSettings # provider, model, dimensions
+    rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k
+    budgets: BudgetSettings       # max_model_calls, max_tool_calls, max_tokens, max_seconds
+    telemetry: TelemetrySettings  # otlp_endpoint, service_name, capture_content=False
+    simulator: SimulatorSettings  # base_url, webhook_secret: SecretStr
+```
+
+Secrets are `SecretStr` and only come from the environment or a git-ignored `.env`. `.env.example` lists every variable with a safe placeholder.
+
+## 4. Identity and the BFF
+
+### 4.1 Endpoints
+
+| Route | Purpose |
+|---|---|
+| `GET /auth/login` | Creates `state`, `nonce` and a PKCE verifier, stores them, redirects to Keycloak. |
+| `GET /auth/callback` | Validates `state` (single use), exchanges the code, validates the ID token, creates the session, sets the cookie. |
+| `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. |
+| `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes every session of the subject. |
+| `GET /auth/verify` | Used by Traefik ForwardAuth to protect Flower and Grafana by role. |
+| `GET /api/v1/me` | Current principal: subject, display name, roles, teams, capabilities. |
+
+### 4.2 Redis keys (core instance)
+
+| Key | Type | TTL | Contents |
+|---|---|---|---|
+| `login:{state}` | hash | 5 min | PKCE verifier, nonce, return URL. Deleted on first read. |
+| `sess:{sid}` | hash | idle timeout, never beyond absolute expiry | Encrypted tokens, subject, roles, teams, CSRF token, created_at, last_seen_at, absolute_expiry |
+| `sess:sub:{subject}` | set | none | All live session IDs for the subject, used by back-channel logout |
+| `sess:{sid}:refresh` | string | 10 s | Refresh lock (`SET NX PX`), so two concurrent requests can't both use a single-use refresh token |
+| `rl:{subject}:{bucket}` | hash | rolling | Token-bucket state, updated atomically by a Lua script |
+
+Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM through `cryptography`). The session ID is 256 bits from `secrets.token_urlsafe`.
+
+### 4.3 Per-request flow
+
+1. Read the cookie, load `sess:{sid}`. If it's missing or past absolute expiry, return 401.
+2. If the access token expires in under `refresh_skew_seconds`, take the refresh lock and refresh. On success: store the new tokens, **rotate the session ID** (new key, new cookie, old key deleted), re-read roles and teams from the new token. If another request holds the lock, wait briefly and reload the session.
+3. For unsafe methods, compare `X-CSRF-Token` with the session's token in constant time.
+4. Build an immutable `Principal(subject, roles, teams, session_id)` and put it in request context.
+5. Slide the idle TTL.
+
+The cookie is `__Host-remitops_session`: HttpOnly, Secure, SameSite=Strict, Path=/. The `__Host-` prefix stops subdomains from setting it.
+
+### 4.4 Keycloak
+
+`infra/keycloak/realm-remitops.json` defines the realm, the `remitops-bff` confidential client (PKCE required), the `remitops-simulator` and `remitops-worker` service-account clients, the six realm roles, a `teams` group mapper, demo users for every role, and token lifetimes. It is imported at container start. Changing it is a reviewed change, like code.
+
+## 5. Policy engine
+
+### 5.1 `policy.yaml`
+
+```yaml
+version: "2026-12-20.1"
+roles:
+  viewer:          { capabilities: [incident.read, runbook.read, chat.use] }
+  responder:       { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
+                     propose: { max_risk: medium } }
+  service_owner:   { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
+                     propose: { max_risk: high, scope: owned_services },
+                     approve: { risks: [low, medium], scope: owned_services } }
+  change_approver: { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
+                     approve: { risks: [low, medium, high] } }
+  auditor:         { capabilities: [incident.read, runbook.read, chat.use, telemetry.read, audit.read] }
+  admin:           { capabilities: [audit.read, admin.users, admin.policy] }
+
+agents:                       # agent ceilings
+  chat:     { capabilities: [incident.read, runbook.read, telemetry.read], propose: none }
+  workflow: { capabilities: [incident.read, runbook.read, telemetry.read], propose: { max_risk: high } }
+
+tools:
+  search_runbooks:      { requires: runbook.read }
+  get_incident:         { requires: incident.read }
+  query_metrics:        { requires: telemetry.read }
+  search_logs:          { requires: telemetry.read }
+  get_topology:         { requires: telemetry.read }
+  list_recent_changes:  { requires: telemetry.read }
+  propose_action:       { requires: propose }
+
+actions:
+  restart_service:     { risk: low,    params: { replicas_affected: { max: 1 } } }
+  scale_service:       { risk: medium, params: { delta: { min: -2, max: 3 } } }
+  toggle_feature_flag: { risk: medium }
+  rollback_deployment: { risk: high }
+
+autonomy:                     # highest tier that may auto-run, per environment
+  dev: low
+  staging: low
+  prod: none                 # low-risk actions in prod need approval like medium ones
+
+invariants:                   # also hard-coded; listed here for readers
+  separation_of_duties: true
+  admin_never_operates: true
+```
+
+The file is validated against a Pydantic schema at load. Every load writes a `policy_versions` row (version, SHA-256, content). A version string that already exists with a different hash fails to load.
+
+### 5.2 Decision functions
+
+```python
+def effective(principal: Principal, agent: AgentKind | None, policy: Policy) -> Grant: ...
+def can(grant: Grant, capability: str, resource: Resource | None) -> Decision: ...
+def visible_tools(grant: Grant, registry: ToolRegistry) -> list[ToolSpec]: ...
+def proposable_actions(grant: Grant, policy: Policy) -> list[ActionType]: ...
+def decide_action(grant: Grant, action: ProposedAction, ctx: ActionContext) -> ActionDecision: ...
+def can_approve(grant: Grant, action: StoredAction, approver: Principal) -> Decision: ...
+```
+
+`Grant` is the intersection of the user's roles, the agent's ceiling and resource scope. Every `Decision` carries `allowed`, a machine-readable `reason` and `policy_version`. The invariants (separation of duties, admin never operates) are checked in code **before** the policy is consulted, so a bad policy edit can't switch them off.
+
+## 6. Agent harness
+
+### 6.1 Tool registry
+
+Every tool is registered with metadata the harness uses. The model never sees the metadata.
+
+```python
+@tool_spec(name="query_metrics", requires="telemetry.read", scope=Scope.SERVICE)
+async def query_metrics(args: QueryMetricsArgs, ctx: ToolContext) -> ToolResult: ...
+```
+
+`ToolContext` holds the principal, the grant, the run ID and the DB session with RLS settings applied. Tools get identity from `ctx`, never from model-supplied arguments.
+
+### 6.2 Middleware
+
+Agents are built with LangChain v1 `create_agent` and a fixed middleware stack, in this order:
+
+| Order | Middleware | Hook | Does |
+|---|---|---|---|
+| 1 | `BudgetMiddleware` | before model / tool | Counts calls, tokens and time. Stops the run with `budget_exceeded`. |
+| 2 | `ToolVisibilityMiddleware` | `wrap_model_call` | Replaces the request's tool list with `visible_tools(grant)`. Rebuilds the `propose_action` schema with an enum of `proposable_actions(grant)`. Records the tool names sent, for the leak suite. |
+| 3 | `ToolGateMiddleware` | `wrap_tool_call` | Re-checks `can()` for the tool and its target resource. On denial returns the fixed refusal `"This tool is not available for your role."`, writes `tool_calls` and audit rows, increments `remitops_tool_denials_total`. Never raises into the model. |
+| 4 | `EvidenceSanitizerMiddleware` | `wrap_tool_call` (after) | Redacts, strips instruction-like lines, wraps the result in `<untrusted_evidence source=... chunk_id=...>`. |
+| 5 | `OutputValidationMiddleware` | after model | Validates the structured output schema, citations ⊆ chunk IDs retrieved in this run, PII and secret scan. On failure: one repair retry with the validation error, then fail closed. |
+| 6 | `LedgerMiddleware` | `wrap_model_call` | Writes `llm_calls` (tokens, cost, latency, cache hit, prompt version). |
+
+The same stack is used by the chat agent and by the investigate node of the workflow. Only the agent ceiling differs.
+
+### 6.3 Deterministic guardrails
+
+Each guardrail is a pure function returning `GuardrailResult(rule_id, passed, detail)`, with unit tests for positive and negative cases.
+
+| Rule | Check |
+|---|---|
+| `IN-LEN` | Input length and line limits. |
+| `IN-INJ` | Known injection patterns (instruction overrides, role-play requests, tool-name smuggling, encoded payloads). |
+| `IN-SEC` | Secrets: cloud key formats, JWTs, private-key headers, high-entropy tokens. |
+| `IN-RATE` | Per-subject token bucket. |
+| `EV-STRIP` | Removes instruction-like lines from evidence. |
+| `EV-PII` | Email, phone, IP, card numbers (Luhn), national ID formats with checksums where defined. |
+| `EV-GATE` | `max_score >= min_relevance` and `distinct_sources >= min_sources`. |
+| `OUT-SCHEMA` | Pydantic schema. |
+| `OUT-CITE` | Every cited chunk ID is in this run's retrieved set. |
+| `OUT-PII` | Same detectors as `EV-PII`, on the output. |
+| `ACT-*` | Parameter bounds, CMDB scope, risk tier, separation of duties, autonomy ceiling. |
+
+Detection patterns live in versioned data files with their own test fixtures, so adding a pattern means adding a test.
+
+## 7. Knowledge and retrieval
+
+**Ingestion** runs on the `bulk` queue: `fetch_source → parse → chunk → redact → embed → upsert`.
+- Fetchers exist only for allow-listed sources (GitLab runbooks, Prometheus and Kubernetes alert runbooks, Kubernetes docs). Each fetcher pins the source's licence and records it in `sources`.
+- Chunking is Markdown heading-aware, about 500 tokens with 15% overlap. The heading path is kept as chunk metadata.
+- A document whose content hash hasn't changed is skipped.
+- Redaction runs before embedding, so no PII reaches an embedding provider.
+
+**Embeddings.** An `EmbeddingProvider` protocol with OpenAI and Hugging Face implementations. Each model has its own table, `embeddings_<slug>` with `vector(n)` and an HNSW index (`vector_cosine_ops`). The table is registered in `embedding_models` and created by a migration helper. The active model is set in configuration. Switching models queues a re-embed job; the old table stays until the new one is complete.
+
+**Hybrid search**, one SQL statement under RLS:
+
+```sql
+WITH v AS (
+  SELECT c.id, row_number() OVER (ORDER BY e.embedding <=> :qvec) AS r
+  FROM embeddings_active e JOIN chunks c ON c.id = e.chunk_id
+  ORDER BY e.embedding <=> :qvec LIMIT :k_candidates
+), t AS (
+  SELECT c.id, row_number() OVER (ORDER BY ts_rank_cd(c.tsv, q) DESC) AS r
+  FROM chunks c, websearch_to_tsquery('english', :qtext) q
+  WHERE c.tsv @@ q LIMIT :k_candidates
+)
+SELECT id, sum(1.0 / (:rrf_k + r)) AS score
+FROM (SELECT * FROM v UNION ALL SELECT * FROM t) s
+GROUP BY id ORDER BY score DESC LIMIT :top_k;
+```
+
+RLS on `chunks` makes both branches see only permitted rows. The evidence gate uses the raw cosine similarity of the best vector hit (not the fused score) for `min_relevance`, and counts distinct `documents.source_id` for `min_sources`.
+
+**Caches** (cache Redis, `allkeys-lru`):
+
+| Key | Value | TTL |
+|---|---|---|
+| `emb:{model}:{sha256(text)}` | embedding vector | 30 days |
+| `ret:v1:{acl_fp}:{model}:{sha256(query)}` | ranked chunk IDs and scores | 10 min |
+| `llm:v1:{acl_fp}:{prompt_version}:{model}:{sha256(messages)}` | model response | 1 hour, chat only |
+
+`acl_fp = sha256(policy_version + sorted(roles) + sorted(teams))`. A permission change gives a new fingerprint, so old cache entries can never be served across a permission boundary.
+
+## 8. Database
+
+**Driver and pooling.** SQLAlchemy 2 async with psycopg 3. The app uses Neon's pooled endpoint; migrations use the direct endpoint. Every unit of work is one transaction.
+
+**Roles.** `remitops_migrator` owns the schema and runs Alembic. `remitops_app` has only the grants it needs: no DDL, no UPDATE or DELETE on `audit_log`, and it is not the table owner, so RLS always applies to it (`FORCE ROW LEVEL SECURITY` is also set).
+
+**RLS context.** At the start of each transaction:
+
+```sql
+SELECT set_config('remitops.subject', :subject, true),
+       set_config('remitops.roles',   :roles_csv, true),
+       set_config('remitops.teams',   :teams_csv, true);
+```
+
+The third argument `true` makes the settings transaction-local, which is what makes this safe behind a transaction-pooling connection pooler. A transaction with no settings sees nothing, because every policy compares against them.
+
+**Example policy** (chunks, through their document):
+
+```sql
+CREATE POLICY chunks_read ON chunks FOR SELECT TO remitops_app USING (
+  EXISTS (
+    SELECT 1 FROM document_acl a
+    WHERE a.document_id = chunks.document_id AND (
+         (a.grantee_type = 'team'      AND a.grantee = ANY (string_to_array(current_setting('remitops.teams', true), ',')))
+      OR (a.grantee_type = 'role'      AND a.grantee = ANY (string_to_array(current_setting('remitops.roles', true), ',')))
+      OR (a.grantee_type = 'principal' AND a.grantee = current_setting('remitops.subject', true))
+    )
+  )
+);
+```
+
+Similar policies cover incidents (team of the service), conversations and messages (owner only), proposed actions and approvals (team scope, plus approver roles), and audit tables (auditor and admin only).
+
+**Triggers.**
+- `approvals_sod`: rejects an insert where `approver_id = proposed_actions.proposed_by`.
+- `audit_log_append_only`: rejects UPDATE and DELETE.
+- `audit_log_chain`: under an advisory lock, sets `prev_hash` to the last row's `hash` and computes `hash = sha256(prev_hash || canonical_json(row))`. The verifier recomputes the chain from the start.
+
+**Migrations.** Alembic, one revision per change, never edited after merge. CI creates a Neon branch, runs `alembic upgrade head`, runs integration tests, then deletes the branch. Local tests use a `pgvector/pgvector` container so they don't depend on the network.
+
+## 9. Incident workflow
+
+### 9.1 State
+
+```python
+class IncidentState(TypedDict):
+    run_id: UUID
+    incident_id: UUID
+    on_behalf_of: PrincipalRef        # resolved on-call responder of the owning team (AGT-7)
+    triage: Triage | None
+    evidence: list[EvidenceChunk]
+    retrieved_chunk_ids: set[UUID]
+    findings: Findings | None
+    proposal: ProposedAction | None
+    decision: ActionDecision | None
+    approval: ApprovalOutcome | None
+    execution: ExecutionResult | None
+    budget: BudgetCounters
+    status: RunStatus
+```
+
+The principal is a reference that is resolved and re-checked against Keycloak and the database when the run resumes. A principal revoked while a run waits for approval makes the run fail closed.
+
+### 9.2 Graph
+
+```
+triage → gather_evidence → evidence_gate ─(insufficient)→ escalate → END
+                                         └(ok)→ investigate → validate_findings → plan_remediation
+→ action_policy ─(deny)→ record_denial → END
+                ├(auto)→ execute → verify → close → END
+                └(approval)→ await_approval [interrupt] ─(approved)→ execute → verify → close → END
+                                                         └(rejected|expired)→ record_outcome → END
+```
+
+- `triage`: small model, structured output.
+- `investigate`: a `create_agent` ReAct subgraph with the harness middleware stack, within the budget.
+- `validate_findings`, `action_policy`, `execute`, `verify`: plain code with no model call.
+- `await_approval`: calls LangGraph `interrupt()` with the approval payload. The approval API resumes the run with `Command(resume=...)` on the same `thread_id`.
+- Checkpointer: `AsyncPostgresSaver` on the same Neon database, using its own tables.
+
+### 9.3 Actions
+
+`ProposedAction(action_type, target_service, params, rationale, cited_chunk_ids)`. `decide_action` returns `deny | auto | approval(required_role)`. The executor:
+
+1. Re-loads the action and re-runs `decide_action` and `can_approve` with the current policy.
+2. Inserts `action_executions` with `idempotency_key = sha256(action_id + attempt_scope)` using `ON CONFLICT DO NOTHING`. If nothing was inserted, the action already ran: return the stored result.
+3. Calls the simulator action API with the worker's service-account token and the idempotency key as a header.
+4. Stores the result. `verify` then polls simulator metrics against the scenario's recovery condition.
+
+## 10. Workers
+
+Celery with Redis core as the broker.
+
+| Setting | Value |
+|---|---|
+| Queues | `urgent` (sev1 runs, approvals resumed), `normal` (other runs, chat side tasks), `bulk` (ingestion, re-embed, evaluation) |
+| Reliability | `task_acks_late=True`, `task_reject_on_worker_lost=True`, `worker_prefetch_multiplier=1`, broker `visibility_timeout` above the longest run budget |
+| Timeouts | soft and hard time limits per task, derived from the run budget |
+| Retries | only for idempotent tasks, exponential backoff with jitter |
+
+Beat schedules: a stale-run reaper (re-queues runs whose heartbeat stopped), approval expiry, scenario clock ticks for the simulator, and the nightly audit-chain verification.
+
+Flower runs behind Traefik ForwardAuth to `/auth/verify?role=admin`.
+
+## 11. API surface
+
+All routes are under `/api/v1`, need a session, and return errors as `application/problem+json`.
+
+| Method and route | Capability |
+|---|---|
+| `GET /me` | any authenticated user |
+| `GET /incidents`, `GET /incidents/{id}` | `incident.read` (RLS scopes the rows) |
+| `GET /incidents/{id}/timeline` | `incident.read` |
+| `GET /incidents/{id}/runs/{run_id}` | `incident.read` |
+| `GET /approvals` | approver of some risk tier |
+| `POST /approvals/{action_id}` | `can_approve` for that action |
+| `POST /chat/conversations`, `GET /chat/conversations` | `chat.use` |
+| `POST /chat/conversations/{id}/messages` | `chat.use`. Returns an SSE stream. |
+| `GET /audit/events`, `GET /audit/verify` | `audit.read` |
+| `GET /admin/policy`, `GET /admin/policy/versions` | `admin.policy` |
+| `POST /alerts` | simulator service account plus a valid HMAC signature and timestamp within 5 minutes |
+
+## 12. Web application
+
+- Vite, React, TypeScript in strict mode, Tailwind, Radix UI primitives, TanStack Query, React Router.
+- One `api()` wrapper: same-origin `fetch` with `credentials: "same-origin"`, sends the CSRF header on unsafe methods, and on 401 sends the user to `/auth/login?return=<current path>`.
+- Nothing is stored in localStorage or sessionStorage. The CSRF token is held in memory, from `/api/v1/me`.
+- The chat stream uses `fetch` with a streamed body reader on a POST. The route is CSRF-protected, and the reader parses SSE frames.
+- The UI hides controls the user lacks, using the capabilities from `/me`. That is a convenience only; the server enforces everything.
+- Design tokens for colour, spacing and type, light and dark themes, WCAG AA contrast checked in CI with axe.
+
+## 13. Observability
+
+- OpenTelemetry SDK with automatic instrumentation for FastAPI, Celery, SQLAlchemy, Redis and httpx. A manual span wraps each graph node and tool call.
+- GenAI spans follow the OpenTelemetry GenAI semantic conventions (model, token counts). Prompt and response content is off by default (`telemetry.capture_content=False`).
+- JSON logs carry `trace_id`, `span_id`, `correlation_id`, `run_id` and the subject hash, never the raw subject or email.
+- Key metrics: `remitops_tool_denials_total{tool,role}`, `remitops_guardrail_triggers_total{rule}`, `remitops_evidence_gate_total{result}`, `remitops_runs_total{status}`, `remitops_approvals_pending`, `remitops_llm_cost_usd_total{provider,model}`, `remitops_queue_depth{queue}`.
+- Grafana dashboards are JSON files in `infra/grafana/dashboards/`, provisioned at start.
+
+## 14. Model gateway
+
+`init_chat_model(f"{provider}:{model}")` for each tier, wrapped with timeouts, retries and a fallback built with `with_fallbacks`. Prompts are versioned files (`prompts/<name>/v<n>.md`); the version is recorded in `llm_calls` and in cache keys. A provider-specific cost table converts tokens to cost and is updated by hand with a date stamp.
+
+## 15. Error handling
+
+| Situation | Behaviour |
+|---|---|
+| Permission denied at the API | 403 problem response, audited |
+| Tool denied | Fixed refusal to the model, audited, metric. The run continues. |
+| Evidence gate fails | No model call. Status `insufficient_evidence`, escalated, audited. |
+| Output validation fails twice | Fail closed: status `invalid_output`, nothing shown or executed |
+| Budget breached | Status `budget_exceeded`, partial findings kept and labelled |
+| Provider error | Retry, then the fallback tier, then status `provider_unavailable` |
+| Worker dies mid-run | Message redelivered (acks late). The run resumes from its last checkpoint. Idempotency keys prevent double execution. |
+| Principal revoked during a paused run | Resume fails closed, audited |
+
+## 16. Testing strategy
+
+| Level | Scope | Tooling |
+|---|---|---|
+| Unit | Policy decisions (table-driven, every role × capability × scope), guardrails, chunking, RRF, hash chain | pytest, Hypothesis for property tests on policy invariants |
+| Integration | RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
+| Contract | RemitOps ↔ simulator HTTP contracts | Pydantic schemas shared through generated OpenAPI clients |
+| End to end | Each role's user stories in the browser | Playwright |
+| Evaluation | PRD §8 suites | `eval/` runner, recorded model responses for CI |
+
+Recorded responses: the model gateway can run in `record` or `replay` mode, keyed by prompt version, model and message hash. Pull-request CI uses `replay`, so the leak gate is deterministic and free. Scheduled and on-demand runs use live providers.
+
+## 17. Local environment
+
+`docker compose up` starts Traefik, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Neon is reached by URL. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
+
+Everything is served on `https://remitops.localhost` through Traefik with a local certificate, so Secure cookies and SameSite rules behave as they would in a real deployment.
+
+## 18. Architecture decision records
+
+To be written in `docs/adr/` during Phase 0 and 1:
+
+1. Deterministic enforcement; LLM-as-judge only offline
+2. BFF with server-side tokens instead of tokens in the browser
+3. Postgres RLS with transaction-local settings
+4. One embeddings table per model
+5. Fixed LangGraph workflow with agentic nodes, instead of a free-form agent
+6. Tool visibility by middleware plus a per-user action enum
+7. Two Redis instances with different eviction policies
+8. Hash-chained audit log in Postgres
+9. Simulator as an external system over HTTP
+10. Recorded model responses for CI evaluation
+
+## 19. Open items
+
+- Choice of Hugging Face embedding model (a small sentence-transformers model run locally, or the Inference API). Decided in Phase 2, based on dimensions and Neon storage.
+- Exact injection-pattern set. Seeded from public prompt-injection datasets with compatible licences, recorded in `SOURCES.md`.
