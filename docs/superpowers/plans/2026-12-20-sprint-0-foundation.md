@@ -6,7 +6,7 @@
 
 **Architecture:** One `remitops` package under `src/` with sub-packages whose import boundaries are enforced by `import-linter`. A FastAPI app factory wires settings, logging, tracing, and the Postgres and Redis clients. Docker Compose runs the platform services. GitHub Actions runs every check.
 
-**Tech stack:** Python 3.12, uv, FastAPI, pydantic-settings, structlog, OpenTelemetry, SQLAlchemy 2 async with psycopg 3, redis-py asyncio, Alembic, pytest, Ruff, mypy, import-linter, Docker Compose, Traefik, OTel Collector, Tempo, Loki, Prometheus, Grafana, Keycloak.
+**Tech stack:** Python 3.12, uv, FastAPI, Neo4j (async driver), pydantic-settings, structlog, OpenTelemetry, SQLAlchemy 2 async with psycopg 3, redis-py asyncio, Alembic, pytest, Ruff, mypy, import-linter, Docker Compose, Traefik, OTel Collector, Tempo, Loki, Prometheus, Grafana, Keycloak.
 
 **Branch:** `sprint-0-foundation`
 
@@ -71,6 +71,7 @@ dependencies = [
   "psycopg[binary]>=3.2",
   "alembic>=1.14",
   "redis>=5.2",
+  "neo4j>=6.0",
   "opentelemetry-sdk>=1.28",
   "opentelemetry-exporter-otlp-proto-grpc>=1.28",
   "opentelemetry-instrumentation-fastapi>=0.49b0",
@@ -275,6 +276,8 @@ BASE_ENV = {
     "REMITOPS_DB__MIGRATOR_URL": "postgresql+psycopg://mig:pw@localhost:5433/remitops",
     "REMITOPS_REDIS__CORE_URL": "redis://localhost:6379/0",
     "REMITOPS_REDIS__CACHE_URL": "redis://localhost:6380/0",
+    "REMITOPS_GRAPH__URI": "bolt://localhost:7687",
+    "REMITOPS_GRAPH__PASSWORD": "pw-local-only",
 }
 
 
@@ -314,9 +317,16 @@ def test_rejects_non_redis_url(env: pytest.MonkeyPatch) -> None:
         Settings(_env_file=None)  # type: ignore[call-arg]
 
 
+def test_rejects_non_bolt_graph_uri(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_GRAPH__URI", "http://localhost:7474")
+    with pytest.raises(ValidationError, match="bolt://"):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+
 def test_secrets_are_not_rendered(env: pytest.MonkeyPatch) -> None:
     rendered = repr(Settings(_env_file=None))  # type: ignore[call-arg]
     assert "pw@" not in rendered
+    assert "pw-local-only" not in rendered
 ```
 
 Create empty `tests/unit/core/__init__.py`.
@@ -366,6 +376,21 @@ class RedisSettings(BaseModel):
         return value
 
 
+class GraphSettings(BaseModel):
+    uri: str
+    user: str = "neo4j"
+    password: SecretStr
+    database: str = "neo4j"
+    query_timeout_ms: int = Field(default=5_000, ge=100)
+
+    @field_validator("uri")
+    @classmethod
+    def _bolt_scheme(cls, value: str) -> str:
+        if not value.startswith(("bolt://", "bolt+s://", "neo4j://", "neo4j+s://")):
+            raise ValueError("graph URI must use bolt:// or neo4j:// (with +s for TLS)")
+        return value
+
+
 class TelemetrySettings(BaseModel):
     enabled: bool = True
     otlp_endpoint: str = "http://localhost:4317"
@@ -385,6 +410,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     db: DatabaseSettings
     redis: RedisSettings
+    graph: GraphSettings
     telemetry: TelemetrySettings = TelemetrySettings()
 
 
@@ -398,7 +424,7 @@ def get_settings() -> Settings:
 ```bash
 uv run pytest tests/unit/core/test_settings.py -v
 ```
-Expected: 5 passed.
+Expected: 6 passed.
 
 - [ ] **Step 5: Write `.env.example`**
 
@@ -415,6 +441,11 @@ REMITOPS_DB__MIGRATOR_URL=postgresql+psycopg://postgres:postgres@localhost:5433/
 REMITOPS_REDIS__CORE_URL=redis://localhost:6379/0
 REMITOPS_REDIS__CACHE_URL=redis://localhost:6380/0
 
+# Local Neo4j from infra/compose.yaml. For AuraDB use neo4j+s://<id>.databases.neo4j.io
+REMITOPS_GRAPH__URI=bolt://localhost:7687
+REMITOPS_GRAPH__USER=neo4j
+REMITOPS_GRAPH__PASSWORD=change-me-local-only
+
 REMITOPS_TELEMETRY__ENABLED=true
 REMITOPS_TELEMETRY__OTLP_ENDPOINT=http://localhost:4317
 REMITOPS_TELEMETRY__SERVICE_NAME=remitops-api
@@ -423,6 +454,7 @@ REMITOPS_TELEMETRY__SERVICE_NAME=remitops-api
 KEYCLOAK_ADMIN_PASSWORD=change-me-local-only
 KEYCLOAK_DB_PASSWORD=change-me-local-only
 GRAFANA_ADMIN_PASSWORD=change-me-local-only
+NEO4J_PASSWORD=change-me-local-only
 ```
 
 - [ ] **Step 6: Commit**
@@ -710,6 +742,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import cast
 
+from neo4j import AsyncDriver, AsyncGraphDatabase
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -725,6 +758,7 @@ class Resources:
     engine: AsyncEngine
     redis_core: Redis
     redis_cache: Redis
+    graph: AsyncDriver
 
     @classmethod
     def open(cls, settings: Settings) -> "Resources":
@@ -732,11 +766,16 @@ class Resources:
             engine=create_engine(settings.db),
             redis_core=Redis.from_url(settings.redis.core_url.get_secret_value()),
             redis_cache=Redis.from_url(settings.redis.cache_url.get_secret_value()),
+            graph=AsyncGraphDatabase.driver(
+                settings.graph.uri,
+                auth=(settings.graph.user, settings.graph.password.get_secret_value()),
+            ),
         )
 
     async def close(self) -> None:
         await self.redis_core.aclose()
         await self.redis_cache.aclose()
+        await self.graph.close()
         await self.engine.dispose()
 
     def checks(self) -> dict[str, Check]:
@@ -744,6 +783,7 @@ class Resources:
             "postgres": self._check_postgres,
             "redis_core": self._ping(self.redis_core),
             "redis_cache": self._ping(self.redis_cache),
+            "neo4j": self.graph.verify_connectivity,
         }
 
     async def _check_postgres(self) -> None:
@@ -763,7 +803,7 @@ class Resources:
 ```bash
 uv run mypy src
 git add src/remitops/core/db.py src/remitops/core/resources.py tests/unit/core/test_db.py
-git commit -m "feat(core): add pooler-safe async engine and Redis clients"
+git commit -m "feat(core): add pooler-safe async engine, Redis clients and Neo4j driver"
 ```
 Expected: mypy reports `Success: no issues found`.
 
@@ -783,7 +823,13 @@ import sys
 import pytest
 from pydantic import SecretStr
 
-from remitops.core.settings import DatabaseSettings, RedisSettings, Settings, TelemetrySettings
+from remitops.core.settings import (
+    DatabaseSettings,
+    GraphSettings,
+    RedisSettings,
+    Settings,
+    TelemetrySettings,
+)
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -802,6 +848,7 @@ def settings() -> Settings:
             core_url=SecretStr("redis://localhost:6379/0"),
             cache_url=SecretStr("redis://localhost:6380/0"),
         ),
+        graph=GraphSettings(uri="bolt://localhost:7687", password=SecretStr("pw-local-only")),
         telemetry=TelemetrySettings(enabled=False),
     )
 ```
@@ -1003,7 +1050,7 @@ def create_app(
 uv run pytest -v
 uv run ruff check . && uv run mypy src && uv run lint-imports
 ```
-Expected: 18 passed. No lint, type or contract errors.
+Expected: 19 passed. No lint, type or contract errors.
 
 - [ ] **Step 7: Commit**
 
@@ -1164,6 +1211,20 @@ services:
     volumes: [postgres:/var/lib/postgresql/data]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 5s, retries: 10 }
 
+  neo4j:
+    # Community edition, Cypher 25. Confirm the tag exists with `docker pull` before committing;
+    # if 2026.10.0 is not published, use the newest 2026.x "-community" tag and update this line.
+    image: neo4j:2026.10.0-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?set in .env}
+      NEO4J_PLUGINS: "[]"
+    ports: ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
+    volumes: [neo4j:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p '${NEO4J_PASSWORD}' 'RETURN 1' >/dev/null"]
+      interval: 10s
+      retries: 12
+
   keycloak-db:
     image: postgres:17-alpine
     environment:
@@ -1234,17 +1295,20 @@ services:
       REMITOPS_REDIS__CORE_URL: redis://redis-core:6379/0
       REMITOPS_REDIS__CACHE_URL: redis://redis-cache:6379/0
       REMITOPS_TELEMETRY__OTLP_ENDPOINT: http://otel-collector:4317
+      REMITOPS_GRAPH__URI: bolt://neo4j:7687
     ports: ["127.0.0.1:8001:8000"]
     depends_on:
       postgres: { condition: service_healthy }
       redis-core: { condition: service_healthy }
       redis-cache: { condition: service_healthy }
+      neo4j: { condition: service_healthy }
       otel-collector: { condition: service_started }
 
 volumes:
   redis-core: {}
   postgres: {}
   keycloak-db: {}
+  neo4j: {}
   tempo: {}
 ```
 
@@ -1425,6 +1489,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      neo4j:
+        image: neo4j:2026.10.0-community
+        env: { NEO4J_AUTH: neo4j/ci-password-only }
+        ports: ["7687:7687"]
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p ci-password-only 'RETURN 1'"
+          --health-interval 10s --health-timeout 10s --health-retries 12
       redis:
         image: redis:7.4-alpine
         ports: ["6379:6379"]
@@ -1437,6 +1508,8 @@ jobs:
       REMITOPS_DB__MIGRATOR_URL: postgresql+psycopg://postgres:postgres@localhost:5432/remitops
       REMITOPS_REDIS__CORE_URL: redis://localhost:6379/0
       REMITOPS_REDIS__CACHE_URL: redis://localhost:6379/1
+      REMITOPS_GRAPH__URI: bolt://localhost:7687
+      REMITOPS_GRAPH__PASSWORD: ci-password-only
       REMITOPS_TELEMETRY__ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
@@ -1655,6 +1728,7 @@ def test_readyz_against_real_services() -> None:
         response = client.get("/readyz")
     assert response.status_code == 200
     assert response.json()["checks"] == {
+        "neo4j": "ok",
         "postgres": "ok",
         "redis_cache": "ok",
         "redis_core": "ok",
@@ -1666,7 +1740,7 @@ Create empty `tests/integration/__init__.py`.
 - [ ] **Step 2: Run against the local platform**
 
 ```bash
-docker compose -f infra/compose.yaml --env-file .env up -d postgres redis-core redis-cache
+docker compose -f infra/compose.yaml --env-file .env up -d postgres redis-core redis-cache neo4j
 uv run pytest -m integration -v
 ```
 Expected: 2 passed (with `.env` copied from `.env.example`).
@@ -1695,7 +1769,7 @@ Expected: every service `running`; services with health checks show `healthy`.
 ```bash
 curl -s http://127.0.0.1:8001/readyz
 ```
-Expected: `{"status":"ok","checks":{"postgres":"ok","redis_cache":"ok","redis_core":"ok"}}`
+Expected: `{"status":"ok","checks":{"neo4j":"ok","postgres":"ok","redis_cache":"ok","redis_core":"ok"}}`
 
 - [ ] **Step 3: Check the edge does not expose probes**
 

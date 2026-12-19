@@ -39,6 +39,7 @@ remitops/
 ├── simulator/         separate package and service: CMDB, telemetry, actions, scenarios
 ├── web/               React + TypeScript + Tailwind SPA
 ├── policy/policy.yaml
+├── ontology/ontology.yaml
 ├── migrations/        Alembic
 ├── infra/             compose files, keycloak realm, traefik, otel collector, grafana provisioning
 ├── eval/              datasets, suites, runner, committed reports
@@ -50,6 +51,7 @@ remitops/
 - `harness` imports only `core` and `identity`. It never imports `agents`, so enforcement can't depend on agent code.
 - `agents` may import `harness`, `knowledge` and `core`, never `actions.executor`. The model's code path physically cannot reach the executor.
 - `api` and `workers` are composition roots: they wire the other packages together.
+- Only `remitops.knowledge.graph.projector` may open Neo4j write sessions. A contract forbids every other module from importing it, and the shared graph client exposes read-only sessions only.
 - `simulator` shares no code with `src/remitops`. It talks to RemitOps only over HTTP, like a real external system.
 
 Tooling: `uv` for dependencies and locking, Python 3.12, Ruff, mypy in strict mode, pytest, pre-commit.
@@ -68,7 +70,8 @@ class Settings(BaseSettings):
     session: SessionSettings      # idle_minutes=30, absolute_hours=8, refresh_skew_seconds=60
     models: ModelSettings         # small/strong/fallback: provider + model, timeouts, retries
     embeddings: EmbeddingSettings # provider, model, dimensions
-    rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k
+    rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k, graph_expansion, reranker
+    graph: GraphSettings          # uri, user, password: SecretStr, database, query_timeout_ms, max_depth=3
     budgets: BudgetSettings       # max_model_calls, max_tool_calls, max_tokens, max_seconds
     telemetry: TelemetrySettings  # otlp_endpoint, service_name, capture_content=False
     simulator: SimulatorSettings  # base_url, webhook_secret: SecretStr
@@ -305,25 +308,94 @@ Embedding cache entries are never invalidated: an embedding is a pure function o
 
 **Metrics:** `remitops_cache_requests_total{cache,result}` and `remitops_cache_rehydration_dropped_total` (chunks dropped by RLS on a cache hit). Hit rate is measured, not assumed.
 
-### 7.2 Topology graph (P1)
+### 7.2 Ontology-guided knowledge graph (Neo4j)
 
-The simulator's CMDB topology is synced into `service_dependencies(from_service_id, to_service_id, kind)` and runbooks are linked to services through `document_services(document_id, service_id)`. No graph database: a depth-limited recursive CTE with a cycle guard is enough at this size and keeps RLS in force.
+**Version pins.** Neo4j Community 2026.x (Cypher 25), the official `neo4j` async Python driver, and `neo4j-graphrag` for extraction. Exact versions are pinned in Sprint 0 after checking that the image runs.
 
-```sql
-WITH RECURSIVE walk(service_id, depth, path) AS (
-  SELECT :start, 0, ARRAY[:start]
-  UNION ALL
-  SELECT d.to_service_id, w.depth + 1, w.path || d.to_service_id
-  FROM walk w JOIN service_dependencies d ON d.from_service_id = w.service_id
-  WHERE w.depth < :max_depth AND NOT d.to_service_id = ANY (w.path)
-)
-SELECT DISTINCT service_id, min(depth) FROM walk GROUP BY service_id;
+**Principle.** Neo4j Community has no access control, so the graph is an **index, never an authority**, in the same way as the cache (§7.1). It holds identifiers and structure. Content, permissions, ownership and risk always come from Postgres under RLS.
+
+**Ontology** (`ontology/ontology.yaml`, validated at load, version recorded with every extraction):
+
+```yaml
+version: "2026-12-20.1"
+node_types:
+  Service:     { source: cmdb }
+  Team:        { source: cmdb }
+  Change:      { source: cmdb }
+  Incident:    { source: app }
+  Document:    { source: lexical }          # id only
+  Chunk:       { source: lexical }          # id and document_id only, never text
+  Component:   { source: extracted, properties: [name] }
+  Alert:       { source: extracted, properties: [name] }
+  Symptom:     { source: extracted, properties: [name] }
+  Metric:      { source: extracted, properties: [name] }
+  Remediation: { source: extracted, properties: [name] }
+relationship_types:
+  DEPENDS_ON:  { source: cmdb }             # Service -> Service
+  OWNED_BY:    { source: cmdb }             # Service -> Team
+  CHANGED:     { source: cmdb }             # Change -> Service
+  AFFECTED:    { source: app }              # Incident -> Service
+  HAS_CHUNK:   { source: lexical }          # Document -> Chunk
+  MENTIONS:    { source: extracted }        # Chunk -> Service | Component | Alert | Symptom | Metric | Remediation
+  INDICATES:   { source: extracted }        # Alert -> Symptom
+  MEASURED_BY: { source: extracted }        # Symptom -> Metric
+  RESOLVED_BY: { source: extracted }        # Symptom -> Remediation
+  APPLIES_TO:  { source: extracted }        # Remediation -> Service | Component
+patterns:                                   # the only extracted triples accepted
+  - [Alert, INDICATES, Symptom]
+  - [Symptom, MEASURED_BY, Metric]
+  - [Symptom, RESOLVED_BY, Remediation]
+  - [Remediation, APPLIES_TO, Service]
+  - [Remediation, APPLIES_TO, Component]
+  - [Component, PART_OF, Service]
 ```
 
-- **Tool:** `trace_dependencies(service, direction, depth<=3)` requires `telemetry.read`. Combined with `list_recent_changes`, it answers "what changed upstream?".
-- **Graph-expanded retrieval:** the services in the triage result are expanded one hop. Runbooks linked to those services join the candidate set with a lower prior weight before fusion.
-- **Reranker:** a `Reranker` protocol (local cross-encoder or API) re-scores the top 30 fused candidates down to `top_k`. Its model and version are part of `retrieval_cfg_hash`.
-- Each component sits behind a setting, so the ablation in PRD §8.1 can switch it off.
+(`PART_OF` is also declared as an extracted relationship type.) Remediation nodes are **hints for investigation only**. The action policy never reads them; proposable actions still come from `policy.yaml`.
+
+**Extraction pipeline** (bulk queue, once per document version):
+
+1. For each redacted chunk, run the `neo4j-graphrag` `LLMEntityRelationExtractor` with the ontology passed as its schema (node types, relationship types, patterns) and structured output enabled.
+2. **We do not use the SDK's writer.** Its output is converted to triples and checked by our deterministic validator: node and relationship types must exist in the ontology, the triple's pattern must be listed, CMDB and application relationship types are rejected, and names are length- and character-checked.
+3. Entity resolution: names are matched to CMDB services and components through a deterministic alias table. Unmatched names stay as extracted nodes, keyed by `(type, normalised name)`.
+4. The accepted and rejected triples are stored in `kg_extractions` with the chunk ID, ontology version and extractor model. Rejections are counted in `remitops_kg_triples_rejected_total{reason}`.
+
+**Projection.** Postgres triggers on `services`, `service_dependencies`, `documents`, `chunks`, `document_services` and `kg_extractions` write to `graph_outbox` in the same transaction. The projector worker reads the outbox in order and applies idempotent `MERGE` and `DELETE` statements in a write session, marks rows processed, and at the end of each batch bumps `corpus_state.generation`. Every extracted relationship carries `source_chunk_ids`; when a chunk is deleted its IDs are removed, and a relationship or extracted node with no remaining sources is deleted. `remitops graph rebuild` wipes the graph and replays it from Postgres, so the graph is always reproducible without re-running extraction.
+
+**Query templates.** All graph reads go through named templates in `remitops/knowledge/graph/queries.py`. Values are parameters, never string-built; labels and relationship types come from allow-listed enums; depth is at most 3; every query has `LIMIT` and runs in a read session with a transaction timeout. Example, dependency traversal constrained to the user's allowed services:
+
+```cypher
+CYPHER 25
+MATCH p = (s:Service {id: $start})-[:DEPENDS_ON*1..3]->(t:Service)
+WHERE all(n IN nodes(p) WHERE n.id IN $allowed_service_ids)
+RETURN t.id AS service_id, min(length(p)) AS depth
+ORDER BY depth LIMIT 50
+```
+
+`$allowed_service_ids` is computed per request from Postgres under RLS. Stopping at hidden nodes prevents inference through services the user cannot see.
+
+**GraphRAG retrieval:**
+
+1. Hybrid search (§7) gives candidate chunks.
+2. Entity linking: service, component and alert names in the question or triage are matched deterministically to graph nodes.
+3. Graph expansion (if `rag.graph_expansion` is on): chunks that `MENTIONS` the linked entities and their one-hop neighbours, plus runbooks of services within one dependency hop, all constrained to the allowed service set. Gives chunk IDs with a lower prior weight.
+4. Reciprocal rank fusion of both candidate lists.
+5. Reranker (if `rag.reranker` is on): a `Reranker` protocol (local cross-encoder or API) re-scores the top 30. Model and version are part of `retrieval_cfg_hash`.
+6. **Re-load every chunk from Postgres under RLS.** Anything the user cannot read disappears.
+7. Evidence gate.
+
+**Tools** (all read-only sessions, all audited with template name and parameters):
+
+| Tool | Requires | Returns (after RLS re-load) |
+|---|---|---|
+| `trace_dependencies(service, direction, depth<=3)` | `telemetry.read` | services with depth |
+| `upstream_changes(service, since, depth<=3)` | `telemetry.read` | changes on upstream services |
+| `related_runbooks(entity, limit)` | `runbook.read` | chunks linked through `MENTIONS` |
+
+An extracted entity's name is shown to the model only if at least one of its `source_chunk_ids` is readable by the user.
+
+**Failure.** If Neo4j is unavailable, retrieval skips steps 2 and 3, the result is flagged `graph_unavailable`, and the run record says so.
+
+**Why no community summaries.** Model-written summaries of graph clusters combine text from documents with different access lists, so no single access list is correct for the summary. They are left out (ADR-0002).
 
 ## 8. Database
 
@@ -361,6 +433,7 @@ Similar policies cover incidents (team of the service), conversations and messag
 **Triggers.**
 - `approvals_sod`: rejects an insert where `approver_id = proposed_actions.proposed_by`.
 - `audit_log_append_only`: rejects UPDATE and DELETE.
+- `graph_outbox_*`: on `services`, `service_dependencies`, `documents`, `chunks`, `document_services` and `kg_extractions`, insert an outbox row in the same transaction (§7.2).
 - `corpus_generation_bump`: a statement-level `AFTER INSERT OR UPDATE OR DELETE` trigger on `documents`, `chunks`, `document_acl`, `embedding_models` and each `embeddings_<model>` table runs `UPDATE corpus_state SET generation = generation + 1`. It is a trigger rather than application code so that no write path can forget it. The row lock serialises concurrent ingestion writers until commit; ingestion runs on the low-concurrency `bulk` queue, and readers are never blocked (MVCC).
 - `audit_log_chain`: under an advisory lock, sets `prev_hash` to the last row's `hash` and computes `hash = sha256(prev_hash || canonical_json(row))`. The verifier recomputes the chain from the start.
 
@@ -426,6 +499,8 @@ Celery with Redis core as the broker.
 | Timeouts | soft and hard time limits per task, derived from the run budget |
 | Retries | only for idempotent tasks, exponential backoff with jitter |
 
+The `bulk` queue also runs knowledge-graph extraction and the graph projector (a single consumer, so outbox order is preserved).
+
 Beat schedules: a stale-run reaper (re-queues runs whose heartbeat stopped), approval expiry, scenario clock ticks for the simulator, and the nightly audit-chain verification.
 
 Flower runs behind Traefik ForwardAuth to `/auth/verify?role=admin`.
@@ -479,6 +554,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 | Output validation fails twice | Fail closed: status `invalid_output`, nothing shown or executed |
 | Budget breached | Status `budget_exceeded`, partial findings kept and labelled |
 | Provider error | Retry, then the fallback tier, then status `provider_unavailable` |
+| Neo4j unavailable | Retrieval falls back to hybrid search, flagged `graph_unavailable`; graph tools return a fixed "graph temporarily unavailable" result |
 | Worker dies mid-run | Message redelivered (acks late). The run resumes from its last checkpoint. Idempotency keys prevent double execution. |
 | Principal revoked during a paused run | Resume fails closed, audited |
 
@@ -487,7 +563,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 | Level | Scope | Tooling |
 |---|---|---|
 | Unit | Policy decisions (table-driven, every role × capability × scope), guardrails, chunking, RRF, hash chain, cache key construction | pytest, Hypothesis for property tests on policy invariants |
-| Integration | Cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
+| Integration | Graph projection and rebuild, Cypher templates against a real Neo4j, traversal limited to the allowed set; cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services, a Neon branch in CI |
 | Contract | RemitOps ↔ simulator HTTP contracts | Pydantic schemas shared through generated OpenAPI clients |
 | End to end | Each role's user stories in the browser | Playwright |
 | Evaluation | PRD §8 suites | `eval/` runner, recorded model responses for CI |
@@ -496,7 +572,7 @@ Recorded responses: the model gateway can run in `record` or `replay` mode, keye
 
 ## 17. Local environment
 
-`docker compose up` starts Traefik, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Neon is reached by URL. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
+`docker compose up` starts Traefik, Neo4j, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Neon is reached by URL. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
 
 Everything is served on `https://remitops.localhost` through Traefik with a local certificate, so Secure cookies and SameSite rules behave as they would in a real deployment.
 
@@ -514,6 +590,7 @@ To be written in `docs/adr/` during Phase 0 and 1:
 8. Hash-chained audit log in Postgres
 9. Simulator as an external system over HTTP
 10. Recorded model responses for CI evaluation
+11. Ontology-guided GraphRAG with Neo4j as an index, not an authority (written early as ADR-0002)
 
 ## 19. Open items
 

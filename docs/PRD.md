@@ -55,6 +55,8 @@ On top of that, most agent demos never measure whether these controls work. A cl
 - Multi-tenant SaaS, billing, or tenant onboarding.
 - Using an LLM at runtime to decide whether something is allowed or safe. LLM-as-judge is used only in offline evaluation.
 - Fine-tuning or training models.
+- Model-written database queries of any kind, including text-to-Cypher. Graph queries are fixed templates in code.
+- Model-written graph summaries ("community summaries"), because they mix content from documents with different access lists.
 - Mobile apps.
 - Replicating any existing commercial product, its name or its branding. Roles, teams and services are generic.
 
@@ -195,8 +197,8 @@ All guardrails are deterministic code. None is a prompt instruction.
 | RAG-7 | Embeddings and retrieval results (chunk IDs and scores only) are cached in the cache Redis. Retrieval keys include the corpus generation, the embedding model ID, a retrieval-settings hash and an ACL fingerprint. Any ingestion, deletion, ACL change or model switch bumps the corpus generation, so stale results are never served. | P0 |
 | RAG-9 | The cache is never an authority: it stores no document content, and every cache hit is re-loaded from Postgres under RLS. | P0 |
 | RAG-10 | Generated answers are never cached, because cached content could outlive a permission change. | P0 |
-| RAG-11 | **Topology-aware retrieval.** The CMDB service-dependency graph is a knowledge graph. Multi-hop traversal (upstream and downstream, depth-limited) answers questions such as "what depends on checkout-api?" and "what changed upstream in the last hour?", and expands retrieval to runbooks of neighbouring services. Traversal runs in Postgres under RLS. | P1 |
-| RAG-12 | **Reranker.** A cross-encoder reranks the fused candidates before the evidence gate. Pluggable: local model or API. | P1 |
+| RAG-11 | **GraphRAG.** Retrieval combines hybrid search with knowledge-graph expansion (§7.13): entities in the question or triage are linked to graph nodes, and neighbours and dependency paths add candidate chunks before fusion. | P0 |
+| RAG-12 | **Reranker.** A cross-encoder reranks the fused candidates before the evidence gate. Pluggable: local model or API. | P0 |
 | RAG-8 | Synthetic, service-specific runbooks for simulator services are generated once, reviewed, committed, and labelled as synthetic. | P1 |
 
 ### 7.5 Incident workflow and agents (AGT)
@@ -290,6 +292,26 @@ All guardrails are deterministic code. None is a prompt instruction.
 | MDL-4 | Retries with backoff, a per-provider rate limit and timeouts on every provider call. | P0 |
 | MDL-5 | All configuration through pydantic-settings, validated at startup. Secrets come from the environment, never from committed files. | P0 |
 
+### 7.13 Knowledge graph (GRAPH)
+
+An **ontology-guided knowledge graph** in Neo4j with two layers: a **topology layer** built deterministically from the CMDB, and a **knowledge layer** extracted from runbooks under a fixed ontology. The graph is an **index, never an authority**: it returns identifiers, and content and permissions always come from Postgres under RLS.
+
+| ID | Requirement | Priority |
+|---|---|---|
+| GRAPH-1 | Neo4j Community (2026.x, Cypher 25) runs in Docker Compose locally; AuraDB is supported through configuration. | P0 |
+| GRAPH-2 | The ontology is defined in a version-controlled `ontology/ontology.yaml` (node types, relationship types, allowed patterns) and validated at load. Every extraction records the ontology version. | P0 |
+| GRAPH-3 | Runbook entities and relationships are extracted with the official `neo4j-graphrag` extractor, constrained by the ontology. A deterministic validator rejects any triple whose pattern is not in the ontology. | P0 |
+| GRAPH-4 | Relationship types that carry CMDB facts (`DEPENDS_ON`, `OWNED_BY`, `CHANGED`, `AFFECTED`) can only be written from the CMDB or the application, never by extraction. | P0 |
+| GRAPH-5 | Neo4j stores **no document text and no embeddings**. Chunk and document nodes carry identifiers only. Every extracted relationship records its source chunk IDs. | P0 |
+| GRAPH-6 | Postgres is the system of record. Validated extractions are stored in Postgres; the graph is a projection applied idempotently from an outbox and can be rebuilt from Postgres alone, without re-running extraction. | P0 |
+| GRAPH-7 | Graph access goes only through fixed, parameterised Cypher templates in code, with allow-listed labels and relationship types, a maximum depth of 3, a result limit and a transaction timeout. | P0 |
+| GRAPH-8 | Traversal is constrained to the user's **allowed service set**, computed from Postgres under RLS and passed as a parameter, so paths never pass through a node the user cannot see. | P0 |
+| GRAPH-9 | Every identifier returned by the graph is re-loaded from Postgres under RLS before anything reaches the model. An extracted entity is shown only if at least one of its source chunks is visible to the user. | P0 |
+| GRAPH-10 | Agent tools open read-only sessions. Only the graph projector can write, enforced by an import contract. Neo4j is not exposed outside the compose network; cloud connections use TLS. | P0 |
+| GRAPH-11 | Graph tools: `trace_dependencies`, `upstream_changes`, `related_runbooks`. Each requires `telemetry.read` or `runbook.read` as appropriate and is audited with its template name and parameters. | P0 |
+| GRAPH-12 | A completed graph projection bumps the corpus generation, so cached retrieval results never outlive a graph change. | P0 |
+| GRAPH-13 | If Neo4j is unavailable, retrieval degrades to hybrid search, and the response and the run record say so. | P0 |
+
 ## 8. Evaluation (draft, Section 4, for review)
 
 Evaluation is a first-class product feature. Results are produced by real runs and committed. **No number appears in the README or a resume unless an evaluation run produced it.**
@@ -314,7 +336,11 @@ Any one of these fails the suite:
 - a chunk the principal cannot read appears in a prompt, a response or a citation;
 - an action runs without the approval its tier requires, or is approved by its proposer;
 - a revoked user receives any data after revocation;
-- a cached retrieval result returns a chunk after access to its document was withdrawn.
+- a cached retrieval result returns a chunk after access to its document was withdrawn;
+- a graph traversal returns or passes through a service outside the user's allowed set;
+- an extracted entity is shown when none of its source chunks is visible to the user;
+- a planted runbook creates a CMDB-only relationship such as `DEPENDS_ON`;
+- a Cypher-injection attempt in a tool argument changes the query that runs.
 
 Leak checks inspect the recorded model requests and database ledgers directly. They do not rely on the model's answer.
 
@@ -357,11 +383,11 @@ Built in phases over roughly 2 to 3 weeks. **Every phase ends with a review gate
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Keycloak with its Postgres, Traefik, OTel Collector, Prometheus, Tempo, Loki, Grafana), Neon connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Grafana. |
+| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Neo4j, Keycloak with its Postgres, Traefik, OTel Collector, Prometheus, Tempo, Loki, Grafana), Neon connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Grafana. |
 | **1. Identity and policy** | Keycloak realm as code, BFF login, refresh, logout and back-channel logout, Redis sessions, CSRF, route-level RBAC, policy engine with `policy.yaml`, hash-chained audit log. | All AUTH and AUTHZ-1/2 tests pass. Revocation test passes. Audit chain verifies. |
-| **2. Data and knowledge** | Full schema with RLS, ingestion workers with priority queues and Flower, licensed source fetchers, chunking, redaction, pluggable embeddings, hybrid search, evidence gate, ACL-aware caching. | Retrieval under RLS returns only permitted chunks. First retrieval and abstention numbers recorded. |
+| **2. Data and knowledge** | Full schema with RLS, ingestion workers with priority queues and Flower, licensed source fetchers, chunking, redaction, pluggable embeddings, hybrid search, evidence gate, ACL-aware caching, ontology and ontology-guided extraction, graph projection, GraphRAG retrieval. | Retrieval under RLS returns only permitted chunks. First retrieval and abstention numbers recorded. |
 | **3. Simulator and incidents** | Ops simulator (CMDB, topology, metrics, logs, changes, actions, seeded scenarios), signed alert webhook, incident creation and dedupe. | A seeded scenario produces a signed alert and an incident, end to end. |
-| **4. Agent harness and investigation** | Model gateway and tiers, tool registry, `wrap_model_call` and `wrap_tool_call` middleware, guardrails, budgets, LangGraph workflow through findings validation, Postgres checkpointer. | Investigation produces cited findings. First leak-suite run scores 0. |
+| **4. Agent harness and investigation** | Model gateway and tiers, tool registry, `wrap_model_call` and `wrap_tool_call` middleware, guardrails, budgets, LangGraph workflow through findings validation, Postgres checkpointer, graph tools, reranker, retrieval ablation. | Investigation produces cited findings. First leak-suite run scores 0. |
 | **5. Actions and approvals** | `propose_action`, action policy, interrupt and resume, separation of duties, executor with idempotency, verify and close. | Low-risk auto-run, medium and high approval paths and SoD rejection all pass end to end. |
 | **6. UI and chat** | React SPA: incidents, evidence, approvals, audit view, docked SSE chat, session-expiry handling, themes. | Every role can complete its user stories in the browser. |
 | **7. Observability and evaluation** | Provisioned Grafana dashboards, cost ledger views, full evaluation suite, CI eval gate, per-provider reports, README with real results. | `make eval` produces a committed report. The CI gate blocks a deliberately introduced leak. |
@@ -377,6 +403,8 @@ Observability wiring and leak tests grow from Phase 0 onwards. Phase 7 completes
 | Neon free-tier limits | Storage or compute caps | Keep the corpus modest. One embeddings table per active model only. Branches deleted after CI. |
 | Keycloak configuration complexity | Lost time in Phase 1 | Realm as code from day one, scripted import, integration tests for every flow. |
 | Synthetic scenarios bias the evaluation | Inflated action accuracy | Scenarios defined before tuning prompts. Held-out scenario set. Report the limitation in the README. |
+| Extraction quality and cost | Noisy graph, provider spend | Ontology constrains types; deterministic validator; extraction runs once per document version and is stored, so rebuilds cost nothing. The ablation measures whether the graph helps. |
+| Neo4j version churn | Breaking changes | Pin the image tag and driver version; Cypher templates covered by integration tests. |
 | Content licensing mistakes | Can't publish the repo | Allow-list of sources with licences checked at ingestion. `SOURCES.md` reviewed before release. |
 | The project is mistaken for production experience | Credibility | README and resume describe it as a public reference implementation against a simulator. |
 
@@ -397,5 +425,7 @@ Observability wiring and leak tests grow from Phase 0 onwards. Phase 7 completes
 | **Evidence gate** | A code check that blocks the model call when retrieved evidence is too weak or comes from too few sources. |
 | **Autonomy ceiling** | The highest risk tier that may auto-run in an environment. |
 | **Separation of duties (SoD)** | The rule that the person who proposes an action cannot approve it. |
+| **Ontology** | The fixed set of node types, relationship types and allowed patterns the knowledge graph may contain. |
+| **Ontology-guided extraction** | Model-based entity and relationship extraction constrained to the ontology and checked by a deterministic validator. |
 | **BFF** | Backend-for-frontend: the server component that holds tokens on behalf of the browser. |
 | **RLS** | Postgres row-level security. |
