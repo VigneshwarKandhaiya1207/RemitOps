@@ -1,0 +1,35 @@
+# RemitOps architecture diagrams
+
+The editable source of every diagram lives in Lucidchart. The PNGs in this folder are exports of those documents. When a diagram changes in Lucid, export it again and replace the PNG here in the same commit.
+
+| # | Diagram | PNG | Editable source |
+|---|---|---|---|
+| 1 | System architecture | [01-system-architecture.png](01-system-architecture.png) | [Lucid: RemitOps - Architecture, page 1](https://lucid.app/lucidchart/bd4c6b10-c7ea-4faf-8da7-28db45ad94c9/edit) |
+| 2 | Incident workflow (LangGraph) | [02-incident-workflow.png](02-incident-workflow.png) | [Lucid: RemitOps - Architecture, page 2](https://lucid.app/lucidchart/bd4c6b10-c7ea-4faf-8da7-28db45ad94c9/edit) |
+| 3 | Permission model | [03-permission-model.png](03-permission-model.png) | [Lucid: RemitOps - Architecture, page 3](https://lucid.app/lucidchart/bd4c6b10-c7ea-4faf-8da7-28db45ad94c9/edit) |
+| 4 | Flow A: login, token refresh, revocation | [04-flow-a-auth.png](04-flow-a-auth.png) | [Lucid: Flow A](https://lucid.app/lucidchart/f8405fa9-f29f-4ee7-8ca3-6d5e9b628f8e/edit) |
+| 5 | Flow B: incident lifecycle, steps 1-22 | [05-flow-b-incident-part1.png](05-flow-b-incident-part1.png) | [Lucid: Flow B](https://lucid.app/lucidchart/6eef3748-a6e0-4179-ac68-6df55c86edfd/edit) |
+| 6 | Flow B: incident lifecycle, steps 23-44 | [06-flow-b-incident-part2.png](06-flow-b-incident-part2.png) | [Lucid: Flow B](https://lucid.app/lucidchart/6eef3748-a6e0-4179-ac68-6df55c86edfd/edit) |
+
+Flow B is exported in two parts because the full diagram is larger than Lucid's PNG export limit.
+
+## System architecture
+
+![System architecture](01-system-architecture.png)
+
+## Incident workflow
+
+![Incident workflow](02-incident-workflow.png)
+
+## Permission model
+
+![Permission model](03-permission-model.png)
+
+## Flow A: authentication
+
+![Flow A](04-flow-a-auth.png)
+
+## Flow B: incident lifecycle
+
+![Flow B part 1](05-flow-b-incident-part1.png)
+![Flow B part 2](06-flow-b-incident-part2.png)
