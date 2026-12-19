@@ -1,0 +1,109 @@
+"""Typed configuration. Every process builds one Settings object at start-up and fails fast."""
+
+from collections.abc import Iterator
+from functools import lru_cache
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Secrets in .env.example contain this marker. They are fine on a laptop, never in CI or a demo.
+PLACEHOLDER_MARKER = "change-me"
+
+
+class _Group(BaseModel):
+    """Base for settings groups. Validation errors must never echo raw input: it may be a secret."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
+class DatabaseSettings(_Group):
+    app_url: SecretStr
+    migrator_url: SecretStr
+    pool_size: int = Field(default=5, ge=1, le=50)
+    statement_timeout_ms: int = Field(default=15_000, ge=100)
+
+    @field_validator("app_url", "migrator_url")
+    @classmethod
+    def _psycopg_driver(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().startswith("postgresql+psycopg://"):
+            raise ValueError("database URLs must start with postgresql+psycopg://")
+        return value
+
+
+class RedisSettings(_Group):
+    core_url: SecretStr
+    cache_url: SecretStr
+
+    @field_validator("core_url", "cache_url")
+    @classmethod
+    def _redis_scheme(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().startswith(("redis://", "rediss://")):
+            raise ValueError("redis URLs must start with redis:// or rediss://")
+        return value
+
+
+class GraphSettings(_Group):
+    uri: str
+    user: str = "neo4j"
+    password: SecretStr
+    database: str = "neo4j"
+    query_timeout_ms: int = Field(default=5_000, ge=100)
+
+    @field_validator("uri")
+    @classmethod
+    def _bolt_scheme(cls, value: str) -> str:
+        if not value.startswith(("bolt://", "bolt+s://", "neo4j://", "neo4j+s://")):
+            raise ValueError("graph URI must use bolt:// or neo4j:// (with +s for TLS)")
+        return value
+
+
+class TelemetrySettings(_Group):
+    enabled: bool = True
+    otlp_endpoint: str = "http://localhost:4317"
+    service_name: str = "remitops-api"
+    capture_content: bool = False
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="REMITOPS_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    env: Literal["local", "ci", "demo"] = "local"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    db: DatabaseSettings
+    redis: RedisSettings
+    graph: GraphSettings
+    telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
+
+    @model_validator(mode="after")
+    def _no_placeholder_secrets_outside_local(self) -> Self:
+        if self.env == "local":
+            return self
+        for path, secret in _secrets(self):
+            if PLACEHOLDER_MARKER in secret.get_secret_value():
+                raise ValueError(
+                    f"{path} holds a placeholder secret; not allowed in env={self.env!r}"
+                )
+        return self
+
+
+def _secrets(model: BaseModel, prefix: str = "") -> Iterator[tuple[str, SecretStr]]:
+    """Yield every SecretStr in a model and its nested models, with a dotted path."""
+    for name in type(model).model_fields:
+        value = getattr(model, name)
+        if isinstance(value, SecretStr):
+            yield f"{prefix}{name}", value
+        elif isinstance(value, BaseModel):
+            yield from _secrets(value, f"{prefix}{name}.")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """The process-wide settings, built once. Tests build their own Settings instead."""
+    return Settings()
