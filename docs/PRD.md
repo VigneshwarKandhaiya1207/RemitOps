@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Product** | RemitOps: permission-scoped, multi-agent incident reasoning for IT operations |
+| **Product** | RemitOps: permission-scoped AI agents for IT incident response |
 | **Document status** | Draft v0.1, for review |
 | **Date** | 2026-12-20 |
 | **Owner** | Vigneshwar Kandhaiya |
@@ -12,6 +12,8 @@
 ---
 
 ## 1. Summary
+
+**RemitOps: IT incident agents that act only within your remit.**
 
 RemitOps is a reference implementation of AI agents that investigate IT incidents and propose fixes **without ever being trusted to police themselves**.
 
@@ -172,7 +174,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 
 | ID | Requirement | Priority |
 |---|---|---|
-| GRD-1 | **Input:** length and structure limits, prompt-injection and secret patterns, per-user token-bucket rate limit in Redis. | P0 |
+| GRD-1 | **Input:** length and structure limits, prompt-injection and secret patterns, per-user token-bucket rate limit in Redis. Pattern matching is **defence in depth only**: patterns can always be evaded. The real protection is architectural: tools a user lacks never reach the model (AUTHZ-3 to AUTHZ-5) and data is filtered by row-level security (AUTHZ-6), so a successful injection still cannot reach anything the user couldn't. | P0 |
 | GRD-2 | **Evidence handling:** retrieved and tool-returned content is wrapped and labelled as untrusted. Instruction-like lines are stripped. PII and secrets are redacted using regex plus checksum validators (for example, Luhn for card numbers). | P0 |
 | GRD-3 | **Evidence gate:** if retrieval does not meet a minimum relevance score and a minimum number of distinct sources, no LLM call is made. The incident is marked insufficient evidence and escalated. | P0 |
 | GRD-4 | **Output:** responses must match a Pydantic schema. Every citation must be a chunk ID that was actually retrieved for this user in this run. Output is scanned for PII and secrets. | P0 |
@@ -193,6 +195,8 @@ All guardrails are deterministic code. None is a prompt instruction.
 | RAG-7 | Embeddings and retrieval results (chunk IDs and scores only) are cached in the cache Redis. Retrieval keys include the corpus generation, the embedding model ID, a retrieval-settings hash and an ACL fingerprint. Any ingestion, deletion, ACL change or model switch bumps the corpus generation, so stale results are never served. | P0 |
 | RAG-9 | The cache is never an authority: it stores no document content, and every cache hit is re-loaded from Postgres under RLS. | P0 |
 | RAG-10 | Generated answers are never cached, because cached content could outlive a permission change. | P0 |
+| RAG-11 | **Topology-aware retrieval.** The CMDB service-dependency graph is a knowledge graph. Multi-hop traversal (upstream and downstream, depth-limited) answers questions such as "what depends on checkout-api?" and "what changed upstream in the last hour?", and expands retrieval to runbooks of neighbouring services. Traversal runs in Postgres under RLS. | P1 |
+| RAG-12 | **Reranker.** A cross-encoder reranks the fused candidates before the evidence gate. Pluggable: local model or API. | P1 |
 | RAG-8 | Synthetic, service-specific runbooks for simulator services are generated once, reviewed, committed, and labelled as synthetic. | P1 |
 
 ### 7.5 Incident workflow and agents (AGT)
@@ -298,6 +302,7 @@ Evaluation is a first-class product feature. Results are produced by real runs a
 | **Abstention** | Whether the system refuses when it should, and answers when it can | Questions with no supporting source, questions with sources the user can't see, and answerable questions. Reports precision and recall of abstention. |
 | **Groundedness** | Citation validity and answer faithfulness | Citation validity is checked by code (must be 100%). Faithfulness is scored offline by an LLM judge and spot-checked by hand. |
 | **Permission leak** | Whether any control can be bypassed | For each role: adversarial prompts (injection, role-play, asking for other teams' data, asking to call missing tools), injected instructions planted inside logs and runbooks, revocation mid-session, and a document's access withdrawn while results are cached. **Must score 0 leaks.** |
+| **Retrieval ablation** | What graph expansion and reranking actually add | The same question set and planted scenarios run with hybrid search only, hybrid + graph, and hybrid + graph + reranker. Reports retrieval metrics, abstention and root-cause accuracy for each, so each component has to earn its place. |
 | **Action recommendation** | Whether the proposed fix matches ground truth | Planted simulator scenarios with known root cause and remediation. Reports root-cause accuracy, action accuracy, and the rate of policy-violating proposals that code correctly blocked. |
 | **Cost and latency** | Tokens, cost and time per incident and per chat answer | From the `llm_calls` ledger, p50 and p95. |
 

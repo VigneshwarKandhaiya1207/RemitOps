@@ -212,7 +212,7 @@ Each guardrail is a pure function returning `GuardrailResult(rule_id, passed, de
 | Rule | Check |
 |---|---|
 | `IN-LEN` | Input length and line limits. |
-| `IN-INJ` | Known injection patterns (instruction overrides, role-play requests, tool-name smuggling, encoded payloads). |
+| `IN-INJ` | Known injection patterns (instruction overrides, role-play requests, tool-name smuggling, encoded payloads). **Defence in depth only.** It raises a flag and a metric; safety never depends on it, because tool visibility and RLS already bound what an injected instruction could reach. |
 | `IN-SEC` | Secrets: cloud key formats, JWTs, private-key headers, high-entropy tokens. |
 | `IN-RATE` | Per-subject token bucket. |
 | `EV-STRIP` | Removes instruction-like lines from evidence. |
@@ -304,6 +304,26 @@ Embedding cache entries are never invalidated: an embedding is a pure function o
 4. The old table is dropped by a later migration.
 
 **Metrics:** `remitops_cache_requests_total{cache,result}` and `remitops_cache_rehydration_dropped_total` (chunks dropped by RLS on a cache hit). Hit rate is measured, not assumed.
+
+### 7.2 Topology graph (P1)
+
+The simulator's CMDB topology is synced into `service_dependencies(from_service_id, to_service_id, kind)` and runbooks are linked to services through `document_services(document_id, service_id)`. No graph database: a depth-limited recursive CTE with a cycle guard is enough at this size and keeps RLS in force.
+
+```sql
+WITH RECURSIVE walk(service_id, depth, path) AS (
+  SELECT :start, 0, ARRAY[:start]
+  UNION ALL
+  SELECT d.to_service_id, w.depth + 1, w.path || d.to_service_id
+  FROM walk w JOIN service_dependencies d ON d.from_service_id = w.service_id
+  WHERE w.depth < :max_depth AND NOT d.to_service_id = ANY (w.path)
+)
+SELECT DISTINCT service_id, min(depth) FROM walk GROUP BY service_id;
+```
+
+- **Tool:** `trace_dependencies(service, direction, depth<=3)` requires `telemetry.read`. Combined with `list_recent_changes`, it answers "what changed upstream?".
+- **Graph-expanded retrieval:** the services in the triage result are expanded one hop. Runbooks linked to those services join the candidate set with a lower prior weight before fusion.
+- **Reranker:** a `Reranker` protocol (local cross-encoder or API) re-scores the top 30 fused candidates down to `top_k`. Its model and version are part of `retrieval_cfg_hash`.
+- Each component sits behind a setting, so the ablation in PRD §8.1 can switch it off.
 
 ## 8. Database
 
