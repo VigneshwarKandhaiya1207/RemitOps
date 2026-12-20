@@ -6,10 +6,14 @@ on this machine: these fixtures drop roles and schemas.
 
 import os
 from collections.abc import Iterator
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
+import sqlalchemy
+from alembic import command
+from alembic.config import Config
 from psycopg import sql
 from psycopg.rows import TupleRow
 from pydantic import SecretStr
@@ -21,6 +25,7 @@ from remitops.core.db_bootstrap import (
     MIGRATOR_ROLE,
     SCHEMA,
     BootstrapSettings,
+    bootstrap,
 )
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -29,6 +34,9 @@ APP_PASSWORD = "app-test-pw-000001"
 # A non-superuser administrator, shaped like Supabase's postgres user: CREATEROLE only.
 DELEGATED_ADMIN = "remitops_test_delegated_admin"
 DELEGATED_ADMIN_PASSWORD = "delegated-admin-pw-1"
+# The roles Supabase's Data API uses. Created here so tests can prove they can reach nothing.
+SUPABASE_API_ROLES = ("anon", "authenticated", "service_role")
+ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 
 @pytest.fixture(scope="session")
@@ -94,17 +102,45 @@ def delegated_admin_settings(
         sql.SQL("GRANT ALL ON SCHEMA {} TO {} WITH GRANT OPTION").format(extensions, role)
     )
 
-    parts = urlsplit(bootstrap_settings.admin_url.get_secret_value())
-    netloc = f"{DELEGATED_ADMIN}:{DELEGATED_ADMIN_PASSWORD}@{parts.netloc.rpartition('@')[2]}"
-    return bootstrap_settings.model_copy(
-        update={"admin_url": SecretStr(urlunsplit(parts._replace(netloc=netloc)))}
-    )
+    url = url_for(bootstrap_settings, DELEGATED_ADMIN, DELEGATED_ADMIN_PASSWORD)
+    return bootstrap_settings.model_copy(update={"admin_url": SecretStr(url)})
+
+
+@pytest.fixture
+def migrated(
+    admin: psycopg.Connection[TupleRow], bootstrap_settings: BootstrapSettings
+) -> BootstrapSettings:
+    """A database as on Supabase (API roles present), bootstrapped and migrated to head."""
+    for role in SUPABASE_API_ROLES:
+        admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+    bootstrap(bootstrap_settings)
+    migrate(url_for(bootstrap_settings, MIGRATOR_ROLE, MIGRATOR_PASSWORD))
+    return bootstrap_settings
+
+
+def url_for(settings: BootstrapSettings, role: str, password: str) -> str:
+    """The admin URL with another role's credentials: same host, port and database."""
+    parts = urlsplit(settings.admin_url.get_secret_value())
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit(parts._replace(netloc=f"{role}:{password}@{host}"))
+
+
+def migrate(url: str, revision: str = "head") -> None:
+    """Run Alembic as the role in the URL, the way the CLI would, through a provided connection."""
+    config = Config(ALEMBIC_INI)
+    engine = sqlalchemy.create_engine(url, poolclass=sqlalchemy.NullPool)
+    try:
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, revision)
+    finally:
+        engine.dispose()
 
 
 def _drop_everything(conn: psycopg.Connection[TupleRow]) -> None:
     for schema in (SCHEMA, EXTENSIONS_SCHEMA):
         conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
-    for role in (APP_ROLE, MIGRATOR_ROLE, DELEGATED_ADMIN):
+    for role in (APP_ROLE, MIGRATOR_ROLE, DELEGATED_ADMIN, *SUPABASE_API_ROLES):
         exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
         if exists:
             conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
