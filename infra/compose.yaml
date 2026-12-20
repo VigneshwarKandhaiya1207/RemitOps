@@ -163,7 +163,10 @@ services:
   api:
     image: remitops-api:dev
     build: { context: .., dockerfile: Dockerfile }
-    environment: *remitops-env
+    environment:
+      <<: *remitops-env
+      # Only the API signs users in, so only the API holds the key to their tokens.
+      REMITOPS_SESSION__ENCRYPTION_KEY: ${REMITOPS_SESSION__ENCRYPTION_KEY:?set in .env}
     # The operator port, for health probes and debugging; users come through Traefik.
     ports: ["127.0.0.1:8001:8000"]
     depends_on:

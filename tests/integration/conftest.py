@@ -1,11 +1,12 @@
-"""Fixtures for tests against a real, throwaway Postgres.
+"""Fixtures for tests against a real, throwaway Postgres and Redis.
 
-They are skipped unless REMITOPS_TEST_ADMIN_URL is set, and they refuse any database that is not
-on this machine: these fixtures drop roles and schemas.
+Postgres tests are skipped unless REMITOPS_TEST_ADMIN_URL is set, Redis tests unless
+REMITOPS_TEST_REDIS_URL is set. Both refuse any server that is not on this machine: these
+fixtures drop roles and schemas, and empty the Redis database they are given.
 """
 
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -17,6 +18,7 @@ from alembic.config import Config
 from psycopg import sql
 from psycopg.rows import TupleRow
 from pydantic import SecretStr
+from redis.asyncio import Redis
 
 from remitops.core.db_bootstrap import (
     APP_ROLE,
@@ -146,3 +148,21 @@ def _drop_everything(conn: psycopg.Connection[TupleRow]) -> None:
         if exists:
             conn.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.fixture
+async def redis_client() -> AsyncIterator[Redis]:
+    """A client for a throwaway local Redis, emptied before and after each test."""
+    url = os.environ.get("REMITOPS_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("set REMITOPS_TEST_REDIS_URL to run tests against a throwaway Redis")
+    host = urlsplit(url).hostname
+    if host not in LOCAL_HOSTS:
+        pytest.fail(f"refusing to empty a non-local Redis at {host!r}")
+    client = Redis.from_url(url, socket_timeout=5, socket_connect_timeout=5)
+    await client.flushdb()
+    try:
+        yield client
+    finally:
+        await client.flushdb()
+        await client.aclose()
