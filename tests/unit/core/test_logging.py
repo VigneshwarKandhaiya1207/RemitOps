@@ -1,0 +1,102 @@
+"""Structured logging: one JSON object per line, trace correlation, and secrets never written."""
+
+import json
+import logging
+from typing import Any
+
+import pytest
+import structlog
+from opentelemetry.sdk.trace import TracerProvider
+from pydantic import SecretStr
+
+from remitops.core.logging import configure_logging
+
+
+def last_line(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    """Parse the last line written to stdout. Fails if it is not a JSON object."""
+    lines = capsys.readouterr().out.strip().splitlines()
+    parsed: dict[str, Any] = json.loads(lines[-1])
+    return parsed
+
+
+def test_log_line_is_json_with_trace_ids(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    tracer = TracerProvider().get_tracer("test")
+    with tracer.start_as_current_span("unit") as span:
+        structlog.get_logger().info("hello", run_id="r-1")
+        context = span.get_span_context()
+
+    line = last_line(capsys)
+    assert line["event"] == "hello"
+    assert line["level"] == "info"
+    assert line["run_id"] == "r-1"
+    assert line["trace_id"] == format(context.trace_id, "032x")
+    assert line["span_id"] == format(context.span_id, "016x")
+    assert "timestamp" in line
+
+
+def test_log_line_outside_span_has_no_trace_id(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    structlog.get_logger().info("no-span")
+    assert "trace_id" not in last_line(capsys)
+
+
+def test_level_filtering(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("WARNING")
+    structlog.get_logger().info("dropped")
+    logging.getLogger("third.party").info("dropped too")
+    assert capsys.readouterr().out == ""
+
+
+def test_standard_library_logs_are_json(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    logging.getLogger("uvicorn.error").warning("server %s", "starting")
+
+    line = last_line(capsys)
+    assert line["event"] == "server starting"
+    assert line["level"] == "warning"
+    assert line["logger"] == "uvicorn.error"
+
+
+def test_sensitive_keys_are_redacted_at_any_depth(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    structlog.get_logger().info(
+        "request",
+        password="p4ss",
+        headers={"Authorization": "Bearer t0ken", "Accept": "application/json"},
+        clients=[{"api_key": "k3y"}],
+    )
+
+    line = last_line(capsys)
+    assert line["password"] == "[REDACTED]"
+    assert line["headers"]["Authorization"] == "[REDACTED]"
+    assert line["headers"]["Accept"] == "application/json"
+    assert line["clients"][0]["api_key"] == "[REDACTED]"
+
+
+def test_credentials_in_urls_are_masked(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    structlog.get_logger().info("connecting", target="postgresql+psycopg://app:s3cret@db:6543/x")
+
+    line = last_line(capsys)
+    assert "s3cret" not in json.dumps(line)
+    assert line["target"] == "postgresql+psycopg://app:***@db:6543/x"
+
+
+def test_secret_values_are_never_rendered(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    # The key is deliberately not sensitive-looking: this proves SecretStr itself stays masked.
+    structlog.get_logger().info("settings", graph=SecretStr("n30j"))
+    assert "n30j" not in capsys.readouterr().out
+
+
+def test_exception_tracebacks_are_redacted(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    try:
+        raise ConnectionError("cannot reach redis://default:r3dis@cache:6379/0")
+    except ConnectionError:
+        structlog.get_logger().exception("startup failed")
+
+    line = last_line(capsys)
+    assert "ConnectionError" in line["exception"]
+    assert "r3dis" not in json.dumps(line)
