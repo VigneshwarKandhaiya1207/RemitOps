@@ -18,7 +18,7 @@ x-remitops-env: &remitops-env
   REMITOPS_REDIS__CACHE_URL: redis://redis-cache:6379/0
   REMITOPS_GRAPH__URI: bolt://neo4j:7687
   REMITOPS_GRAPH__PASSWORD: ${REMITOPS_GRAPH__PASSWORD:?set in .env}
-  # No Collector yet; the observability profile (Story 10b) turns this on.
+  # Off by default; the observability overlay (compose.observability.yaml) turns it on.
   REMITOPS_TELEMETRY__ENABLED: "false"
 
 services:

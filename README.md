@@ -4,7 +4,104 @@
 
 RemitOps is a public reference implementation of governed AI agents for IT operations: multi-agent incident triage and remediation where every permission check and guardrail is enforced deterministically in code, never delegated to the language model.
 
-> Status: under active development, built story by story. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
+> **Status:** the foundation (Sprint 0) is in place; everything else below is planned and marked as such. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
+
+## The model proposes, code decides
+
+An agent that investigates incidents for people with different permissions must never be its own police: a model can be talked out of its rules by an instruction planted in a log line or a runbook. So every permission and guardrail is a deterministic check in code, in layers, so that no single mistake grants access ([ADR-0001](docs/adr/0001-deterministic-enforcement.md)).
+
+| Layer | Enforces | Status |
+|---|---|---|
+| 0. Import contracts | Agent code cannot import the code that performs actions | **In place**, checked in CI (below) |
+| 1. Route dependency | Every API route requires an authenticated user with the right role | Planned (S1-10) |
+| 2. Tool visibility | The model is only shown the tools the user's role allows | Planned (S4-5) |
+| 3. Tool call re-check | Every tool call is checked again, with its arguments, before it runs | Planned (S4-6) |
+| 4. Row-level security | Postgres returns only rows the user may see, whatever query runs | Planned (S2-2, S2-3) |
+
+## What exists today (Sprint 0)
+
+- **API skeleton** (FastAPI): liveness `/healthz`, and readiness `/readyz` that checks Postgres, both Redis instances and Neo4j in parallel, each with a timeout; connections are warmed up at start-up.
+- **Configuration** with pydantic-settings: typed, validated at start-up, secrets never printed.
+- **Structured JSON logs** with secrets redacted, carrying the OpenTelemetry `trace_id`.
+- **Postgres on Supabase or locally**, safe behind a transaction pooler: a least-privilege application role, a separate schema-owner role used only for migrations, and a dedicated schema the Supabase Data API cannot reach ([ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md)). Alembic migrations refuse to run as any other role.
+- **Local platform** in Docker Compose: Postgres with pgvector, two Redis instances (state and cache), Neo4j, a one-shot database setup, and the API in a non-root container. Images pinned by digest; ports on `127.0.0.1` only.
+- **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
+- **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, and integration tests against a real Postgres.
+
+## Quick start
+
+You need Docker (with Compose v2), [uv](https://docs.astral.sh/uv/) and Git Bash or another POSIX shell.
+
+```bash
+git clone https://github.com/VigneshwarKandhaiya1207/RemitOps.git
+cd RemitOps
+cp .env.example .env              # local defaults; .env is git-ignored
+uv sync                           # Python 3.12 and every dependency, from uv.lock
+uv run pre-commit install         # run the checks on every commit
+```
+
+Every Compose command needs the file **and** `--env-file .env` (Compose would otherwise look for `.env` next to the compose file, in `infra/`, and stop on the first missing variable). Two shell functions save the typing; add them to `~/.bashrc` if you like:
+
+```bash
+dc()  { docker compose -f infra/compose.yaml --env-file .env "$@"; }
+dco() { docker compose -f infra/compose.yaml -f infra/compose.observability.yaml --env-file .env "$@"; }
+```
+
+Start the platform, then check it is ready:
+
+```bash
+dc up -d --build                  # stores, then setup (roles, schema, migrations), then the API
+curl -s http://127.0.0.1:8001/readyz
+# {"status":"ok","checks":{"neo4j":"ok","postgres":"ok","redis_cache":"ok","redis_core":"ok"}}
+```
+
+With traces: start with `dco` instead of `dc`, open Jaeger at <http://127.0.0.1:16686>, choose the service `remitops-api`, and find the trace of a `/readyz` request. Every API log line carries its `trace_id`, so you can also paste one from `dco logs api` into Jaeger's search box.
+
+Stop with `dc down` (or `dco down`); add `-v` to delete the data volumes as well.
+
+### Run the API outside Docker
+
+```bash
+uv run uvicorn --factory remitops.api.app:create_app --port 8000
+```
+
+It reads `.env` from the repository root, so point the URLs there at the Compose ports (`localhost:5433`, `6379`, `6380`, `7687`), which is what `.env.example` already does.
+
+## Running the checks
+
+```bash
+uv run pre-commit run --all-files   # everything below, plus file hygiene and the secret scan
+uv run ruff check . && uv run ruff format --check .
+uv run mypy src
+uv run lint-imports
+uv run pytest tests/unit
+```
+
+**Integration tests** need a Postgres they are allowed to destroy: they create and drop roles and schemas. Use a separate container (port 5434), never the Compose database or Supabase; the tests refuse any host that is not on this machine.
+
+```bash
+docker run -d --name remitops-pg-it -e POSTGRES_PASSWORD=local-admin-pw -p 127.0.0.1:5434:5432 \
+  pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+export REMITOPS_TEST_ADMIN_URL=postgresql+psycopg://postgres:local-admin-pw@localhost:5434/postgres
+uv run pytest tests/integration
+docker rm -f remitops-pg-it         # when you are done
+```
+
+Without `REMITOPS_TEST_ADMIN_URL` the integration tests are skipped, not failed. CI always runs them.
+
+**Secret scan of the full history**, as CI runs it:
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/repo" \
+  zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+  git /repo --redact --verbose     # ... no leaks found
+```
+
+## Windows notes
+
+- **Running uvicorn directly on Windows**: add `--loop asyncio:SelectorEventLoop`. Uvicorn uses the Proactor event loop on Windows, which the async Postgres driver does not support. Not needed in Docker or WSL.
+- **Git Bash rewrites paths** such as `/repo` in Docker arguments into Windows paths; prefix the command with `MSYS_NO_PATHCONV=1`, as above.
+- Line endings are normalised to LF by `.gitattributes` and a pre-commit hook, so a Windows checkout produces no spurious diffs.
 
 ## Security starts at the import layer
 
@@ -42,6 +139,16 @@ import remitops.agents  # noqa: F401
 
 and run `uv run lint-imports` again. It reports `Contracts: 3 kept, 1 broken.` and names *harness depends only on core and identity* with the import chain. Remove the line to restore the build.
 
+## Decisions
+
+Architecture decisions are recorded as ADRs in [`docs/adr`](docs/adr):
+
+- [ADR-0001](docs/adr/0001-deterministic-enforcement.md): the model proposes, code decides
+- [ADR-0002](docs/adr/0002-ontology-guided-graphrag.md): ontology-guided GraphRAG
+- [ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md): Supabase Postgres, in a dedicated schema
+
+New ones start from the [template](docs/adr/0000-template.md).
+
 ## Licence
 
-MIT
+[MIT](LICENSE)

@@ -42,6 +42,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The whole history, so the secret scan covers every commit, not only the latest.
+          fetch-depth: 0
+
+      # Runs as the runner's own user: git refuses to read a repository owned by someone else.
+      - name: Secret scan (full history)
+        run: >-
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo"
+          zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --redact --verbose
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -53,6 +62,13 @@ jobs:
 
       - name: Install dependencies (exactly as locked)
         run: uv sync --frozen
+
+      # The file-hygiene hooks from .pre-commit-config.yaml. Skipped here: the code checks (their
+      # own steps follow) and the staged-only gitleaks hook (the full scan above replaces it).
+      - name: Pre-commit hooks
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+        env:
+          SKIP: gitleaks,ruff-check,ruff-format,mypy,import-contracts
 
       - name: Lint
         run: uv run ruff check .
