@@ -1,0 +1,25 @@
+# The build context sent to Docker. An allow-list would be stricter, but Docker only supports
+# exclusions, so everything the image does not need is listed here.
+
+# Secrets: never in an image layer, where anyone with the image could read them.
+.env
+.env.*
+
+# Version control, local environments and caches.
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.import_linter_cache
+
+# Not needed at runtime.
+.github
+docs
+tests
+infra
+README.md
+Dockerfile
+.dockerignore
