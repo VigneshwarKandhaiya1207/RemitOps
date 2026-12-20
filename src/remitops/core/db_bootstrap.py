@@ -140,6 +140,12 @@ def _ensure_role(conn: Connection, role: str, password: SecretStr) -> None:
 
 def _ensure_schema(conn: Connection) -> None:
     schema, owner = sql.Identifier(SCHEMA), sql.Identifier(MIGRATOR_ROLE)
+    if not _is_superuser(conn):
+        # A delegated administrator (CREATEROLE, as Supabase's postgres) may manage the roles it
+        # creates but not act as them, and handing a schema to a role requires acting as it.
+        # SET TRUE allows exactly that; INHERIT FALSE keeps the migrator's privileges out of the
+        # administrator's normal session.
+        conn.execute(sql.SQL("GRANT {} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE").format(owner))
     conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {} AUTHORIZATION {}").format(schema, owner))
     # Corrects the owner if the schema already existed under someone else.
     conn.execute(sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(schema, owner))
@@ -169,6 +175,11 @@ def _verify_app_cannot_act_as_migrator(conn: Connection) -> None:
     row = conn.execute(query, (APP_ROLE, MIGRATOR_ROLE)).fetchone()
     if row is None or row[0]:
         raise BootstrapError(f"{APP_ROLE} is a member of {MIGRATOR_ROLE}; it must not be")
+
+
+def _is_superuser(conn: Connection) -> bool:
+    row = conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()
+    return bool(row and row[0])
 
 
 def _role_exists(conn: Connection, role: str) -> bool:

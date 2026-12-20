@@ -121,3 +121,17 @@ def test_an_over_privileged_role_stops_the_bootstrap_and_changes_nothing(
     # One transaction: the migrator role and the schema were rolled back with it.
     assert not exists(admin, "SELECT 1 FROM pg_roles WHERE rolname = %s", MIGRATOR_ROLE)
     assert not exists(admin, "SELECT 1 FROM pg_namespace WHERE nspname = %s", SCHEMA)
+
+
+def test_works_with_an_administrator_that_is_not_a_superuser(
+    admin: Admin, delegated_admin_settings: BootstrapSettings
+) -> None:
+    # Supabase's postgres user has CREATEROLE but is not a superuser.
+    bootstrap(delegated_admin_settings)
+
+    owner = admin.execute(
+        "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = %s", (SCHEMA,)
+    ).fetchone()
+    assert owner == (MIGRATOR_ROLE,)
+    with login(delegated_admin_settings, APP_ROLE, APP_PASSWORD) as conn:
+        assert conn.execute("SHOW search_path").fetchone() == ("remitops, extensions",)
