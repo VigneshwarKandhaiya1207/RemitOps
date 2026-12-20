@@ -71,6 +71,63 @@ services:
       start_period: 30s
       retries: 30
 
+  # Keycloak's own database: identity data never shares a database or credentials with RemitOps.
+  # Not published on any port; only Keycloak reaches it.
+  keycloak-db:
+    image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set in .env}
+    volumes: [keycloak-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 2s
+      retries: 30
+
+  # The identity provider, in production mode (not start-dev), configured only by the realm file
+  # in infra/keycloak. The realm is imported on first start; Keycloak skips an existing realm, so
+  # after changing the file, recreate its database: docker compose ... down -v (or rm keycloak-db).
+  keycloak:
+    image: keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    command: ["start", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak  # gitleaks:allow (no credential)
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set in .env}
+      # Plain HTTP until Traefik terminates TLS (S1-2). Tokens are issued for this public URL;
+      # containers may reach Keycloak at http://keycloak:8080 without changing the issuer.
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      # Health endpoints on the management port (9000), which is not published.
+      KC_HEALTH_ENABLED: "true"
+      # A temporary administrator of the master realm, for the admin console only.
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set in .env}
+      # Fill the realm file's ${...} placeholders at import.
+      REMITOPS_KEYCLOAK_BFF_SECRET: ${REMITOPS_KEYCLOAK_BFF_SECRET:?set in .env}
+      REMITOPS_KEYCLOAK_SIMULATOR_SECRET: ${REMITOPS_KEYCLOAK_SIMULATOR_SECRET:?set in .env}
+      REMITOPS_KEYCLOAK_WORKER_SECRET: ${REMITOPS_KEYCLOAK_WORKER_SECRET:?set in .env}
+      REMITOPS_KEYCLOAK_DEMO_PASSWORD: ${REMITOPS_KEYCLOAK_DEMO_PASSWORD:?set in .env}
+    volumes:
+      - ./keycloak/realm-remitops.json:/opt/keycloak/data/import/realm-remitops.json:ro
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      keycloak-db: { condition: service_healthy }
+    healthcheck:
+      # The image has no curl or wget: bash opens the socket and asks /health/ready directly.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          head -n 1 <&3 | grep -q ' 200 '
+      interval: 5s
+      start_period: 60s
+      retries: 30
+
   # Runs once: the bootstrap as administrator (roles, schema), then migrations as the migrator.
   setup:
     image: remitops-api:dev
@@ -102,3 +159,4 @@ volumes:
   postgres: {}
   redis-core: {}
   neo4j: {}
+  keycloak-db: {}
