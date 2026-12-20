@@ -29,6 +29,10 @@ _SENSITIVE_KEY = re.compile(
 # scheme://user:password@host  ->  scheme://user:***@host
 _URL_CREDENTIALS = re.compile(r"(?P<head>\b[a-z][a-z0-9+.-]*://[^:/@\s]*:)[^@\s/]+(?=@)")
 
+# Libraries that install their own handlers and stop propagation. Their lines must still reach
+# the root handler, or they bypass JSON formatting, redaction and trace IDs.
+_SELF_CONFIGURED_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
 
 def _is_sensitive(key: object) -> bool:
     return isinstance(key, str) and bool(_SENSITIVE_KEY.search(key.lower().replace("-", "_")))
@@ -103,3 +107,8 @@ def configure_logging(level: str = "INFO") -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(numeric_level)
+
+    for name in _SELF_CONFIGURED_LOGGERS:
+        library_logger = logging.getLogger(name)
+        library_logger.handlers.clear()
+        library_logger.propagate = True

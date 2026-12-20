@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sys
 from typing import Any
 
 import pytest
@@ -56,6 +57,23 @@ def test_standard_library_logs_are_json(capsys: pytest.CaptureFixture[str]) -> N
     assert line["event"] == "server starting"
     assert line["level"] == "warning"
     assert line["logger"] == "uvicorn.error"
+
+
+@pytest.mark.parametrize("name", ["uvicorn", "uvicorn.error", "uvicorn.access"])
+def test_uvicorn_loggers_are_routed_through_the_pipeline(
+    capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    # What uvicorn's default log config does at startup, before our app factory runs.
+    uvicorn_logger = logging.getLogger(name)
+    uvicorn_logger.handlers = [logging.StreamHandler(sys.stderr)]
+    uvicorn_logger.propagate = False
+
+    configure_logging("INFO")
+    uvicorn_logger.info("Started server process")
+
+    line = last_line(capsys)
+    assert line["event"] == "Started server process"
+    assert line["logger"] == name
 
 
 def test_sensitive_keys_are_redacted_at_any_depth(capsys: pytest.CaptureFixture[str]) -> None:
