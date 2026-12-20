@@ -54,7 +54,7 @@ def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
     engine = create_engine(
-        settings.db.migrator_url.get_secret_value(),
+        settings.db.require_migrator_url().get_secret_value(),
         poolclass=pool.NullPool,
         connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS},
     )

@@ -8,12 +8,12 @@
 
 name: remitops
 
-# Settings every RemitOps process needs (the API, and Alembic in the setup service).
+# Settings every RemitOps process needs (the API, and Alembic in the setup service). The
+# migrator's URL is deliberately not here: only the setup service gets it (see below).
 x-remitops-env: &remitops-env
   REMITOPS_ENV: local
   REMITOPS_LOG_LEVEL: ${REMITOPS_LOG_LEVEL:-INFO}
   REMITOPS_DB__APP_URL: postgresql+psycopg://remitops_app:${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}@postgres:5432/postgres
-  REMITOPS_DB__MIGRATOR_URL: postgresql+psycopg://remitops_migrator:${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}@postgres:5432/postgres
   REMITOPS_REDIS__CORE_URL: redis://redis-core:6379/0
   REMITOPS_REDIS__CACHE_URL: redis://redis-cache:6379/0
   REMITOPS_GRAPH__URI: bolt://neo4j:7687
@@ -78,6 +78,8 @@ services:
     command: ["sh", "-c", "python -m remitops.core.db_bootstrap && alembic upgrade head"]
     environment:
       <<: *remitops-env
+      # Only this one-shot service holds the schema owner's and the administrator's credentials.
+      REMITOPS_DB__MIGRATOR_URL: postgresql+psycopg://remitops_migrator:${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}@postgres:5432/postgres
       REMITOPS_BOOTSTRAP_ADMIN_URL: postgresql+psycopg://postgres:${POSTGRES_ADMIN_PASSWORD:?set in .env}@postgres:5432/postgres
       REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD: ${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}
       REMITOPS_BOOTSTRAP_APP_PASSWORD: ${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}

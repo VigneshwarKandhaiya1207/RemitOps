@@ -27,8 +27,8 @@ def settings() -> Settings:
         _env_file=None,  # type: ignore[call-arg]
         env="ci",
         db=DatabaseSettings(
+            # No migrator_url: the API must run without the schema owner's credentials.
             app_url=SecretStr("postgresql+psycopg://remitops_app:pw@127.0.0.1:1/db"),
-            migrator_url=SecretStr("postgresql+psycopg://remitops_migrator:pw@127.0.0.1:1/db"),
         ),
         redis=RedisSettings(
             core_url=SecretStr("redis://127.0.0.1:1/0"),
