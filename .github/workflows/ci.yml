@@ -20,6 +20,22 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    # A throwaway Postgres for the integration tests. The image is pinned by digest, like the
+    # actions below; it is the image the tests were verified against locally (pg17 tag).
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+        env:
+          POSTGRES_PASSWORD: ci-only-admin-pw
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
     steps:
       # Third-party actions are pinned to a full commit hash (tags can be moved).
       - name: Check out
@@ -52,3 +68,8 @@ jobs:
 
       - name: Unit tests
         run: uv run pytest
+
+      - name: Integration tests
+        run: uv run pytest -m integration
+        env:
+          REMITOPS_TEST_ADMIN_URL: postgresql+psycopg://postgres:ci-only-admin-pw@localhost:5433/postgres
