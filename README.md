@@ -26,7 +26,7 @@ An agent that investigates incidents for people with different permissions must 
 - **Postgres on Supabase or locally**, safe behind a transaction pooler: a least-privilege application role, a separate schema-owner role used only for migrations, and a dedicated schema the Supabase Data API cannot reach ([ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md)). Alembic migrations refuse to run as any other role.
 - **Local platform** in Docker Compose: Postgres with pgvector, two Redis instances (state and cache), Neo4j, a one-shot database setup, and the API in a non-root container. Images pinned by digest; ports on `127.0.0.1` only.
 - **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
-- **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, and integration tests against a real Postgres.
+- **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
 
@@ -83,11 +83,21 @@ uv run pytest tests/unit
 docker run -d --name remitops-pg-it -e POSTGRES_PASSWORD=local-admin-pw -p 127.0.0.1:5434:5432 \
   pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
 export REMITOPS_TEST_ADMIN_URL=postgresql+psycopg://postgres:local-admin-pw@localhost:5434/postgres
-uv run pytest tests/integration
+uv run pytest -m integration
 docker rm -f remitops-pg-it         # when you are done
 ```
 
 Without `REMITOPS_TEST_ADMIN_URL` the integration tests are skipped, not failed. CI always runs them.
+
+**Platform smoke tests** check the running stack from the outside, over HTTP: liveness, readiness of every dependency, and the trace path. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger.
+
+```bash
+dco up -d --build --wait
+REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
+  uv run pytest -m platform -v      # 4 passed
+```
+
+Without `REMITOPS_JAEGER_URL` (for example after `dc up`, with no Jaeger) the two trace tests are skipped.
 
 **Secret scan of the full history**, as CI runs it:
 
