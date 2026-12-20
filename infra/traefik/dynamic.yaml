@@ -1,0 +1,81 @@
+# Traefik dynamic configuration: routes, security headers and TLS.
+#
+#   https://remitops.localhost       -> the API (and, later, the web app)
+#   https://auth.remitops.localhost  -> Keycloak
+#
+# TLS ends here; the services behind it are reached over Compose's internal network and are not
+# published. Checked by tests/unit/infra/test_edge.py.
+
+http:
+  routers:
+    # Health probes report internal state, so they are not public: they answer only on the
+    # operator port (127.0.0.1:8001). Through the edge they get a 404.
+    app:
+      rule: "Host(`remitops.localhost`) && !PathRegexp(`^/(healthz|readyz)$`)"
+      entryPoints: [websecure]
+      service: api
+      middlewares: [app-headers, app-body-limit]
+      tls: {}
+
+    identity:
+      rule: "Host(`auth.remitops.localhost`)"
+      entryPoints: [websecure]
+      service: keycloak
+      middlewares: [identity-headers]
+      tls: {}
+
+  middlewares:
+    app-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentSecurityPolicy: >-
+          default-src 'self'; frame-ancestors 'none'; base-uri 'self';
+          form-action 'self'; object-src 'none'
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: no-referrer
+        permissionsPolicy: "camera=(), microphone=(), geolocation=(), payment=()"
+        customResponseHeaders:
+          Cross-Origin-Opener-Policy: same-origin
+          # An empty value removes the header: responses do not name the server software.
+          Server: ""
+          X-Powered-By: ""
+
+    # Request bodies over 1 MB are refused before they reach the API.
+    app-body-limit:
+      buffering:
+        maxRequestBodyBytes: 1048576
+
+    # Keycloak sends its own Content-Security-Policy, made for its login pages; adding ours would
+    # break them. Everything else still applies.
+    identity-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentTypeNosniff: true
+        referrerPolicy: no-referrer
+        customResponseHeaders:
+          Server: ""
+          X-Powered-By: ""
+
+  services:
+    api:
+      loadBalancer:
+        servers:
+          - url: http://api:8000
+    keycloak:
+      loadBalancer:
+        servers:
+          - url: http://keycloak:8080
+
+tls:
+  # Issued by the local CA (the certs service) for both host names; never committed.
+  certificates:
+    - certFile: /certs/server.crt
+      keyFile: /certs/server.key
+  options:
+    default:
+      minVersion: VersionTLS12
+      # No certificate is presented for a host name it was not issued for.
+      sniStrict: true

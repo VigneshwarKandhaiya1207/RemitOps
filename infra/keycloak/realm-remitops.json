@@ -81,12 +81,12 @@
       "serviceAccountsEnabled": false,
       "frontchannelLogout": false,
       "redirectUris": [
-        "http://localhost:8001/auth/callback"
+        "https://remitops.localhost/auth/callback"
       ],
       "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:8001/",
+        "post.logout.redirect.uris": "https://remitops.localhost/",
         "use.refresh.tokens": "true"
       },
       "defaultClientScopes": [

@@ -48,7 +48,9 @@ USER 10001
 EXPOSE 8000
 
 # Liveness only: /healthz touches no dependency. Python, because the slim image has no curl.
-HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+HEALTHCHECK --interval=10s --timeout=10s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
 
-CMD ["uvicorn", "--factory", "remitops.api.app:create_app", "--host", "0.0.0.0", "--port", "8000"]
+# --no-server-header: responses do not name the server software.
+CMD ["uvicorn", "--factory", "remitops.api.app:create_app", "--host", "0.0.0.0", "--port", "8000", \
+     "--no-server-header"]

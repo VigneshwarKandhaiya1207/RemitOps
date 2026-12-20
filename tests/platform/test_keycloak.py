@@ -3,9 +3,11 @@
 The unit tests (tests/unit/infra/test_realm.py) check the realm file. These check what Keycloak
 does with it: who can get a token, by which flow, and what the token says.
 
-Skipped unless REMITOPS_KEYCLOAK_URL is set (for example http://localhost:8080). The client
-secrets and the demo password come from the variables Compose passes to Keycloak; export only
-those from .env first:  export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)
+Skipped unless REMITOPS_KEYCLOAK_URL is set (https://auth.remitops.localhost) and REMITOPS_TLS_CA
+names the local CA certificate. The client secrets and the demo password come from the variables
+Compose passes to Keycloak; export only those from .env first:
+
+    export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)
 """
 
 import base64
@@ -24,15 +26,16 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
+from tests.platform._tls import tls_context
+
 pytestmark = pytest.mark.platform
 
 REALM = "remitops"
 ROLES = {"viewer", "responder", "service_owner", "change_approver", "auditor", "admin"}
 BFF = "remitops-bff"
 SIMULATOR = "remitops-simulator"
-REDIRECT_URI = "http://localhost:8001/auth/callback"
+REDIRECT_URI = "https://remitops.localhost/auth/callback"
 ACCESS_TOKEN_SECONDS = 300
-LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
 
 
 def _env(name: str) -> str:
@@ -45,8 +48,8 @@ def _env(name: str) -> str:
 @pytest.fixture(scope="module")
 def keycloak_url() -> str:
     url = _env("REMITOPS_KEYCLOAK_URL").rstrip("/")
-    if urlsplit(url).scheme not in {"http", "https"}:
-        pytest.fail("REMITOPS_KEYCLOAK_URL must be an http(s) URL")
+    if urlsplit(url).scheme != "https":
+        pytest.fail("REMITOPS_KEYCLOAK_URL must be an https URL: Keycloak is served by the edge")
     return url
 
 
@@ -67,22 +70,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class _BrowserCookiePolicy(http.cookiejar.DefaultCookiePolicy):
-    """Send Secure cookies to http://localhost, as browsers do: localhost is a secure context.
-
-    Keycloak marks its login-session cookies Secure even over HTTP. Python's default policy sends
-    them only over https, so without this the login form would arrive without its session.
-    """
-
-    def return_ok_secure(self, cookie: http.cookiejar.Cookie, request: Any) -> bool:
-        local = urlsplit(request.get_full_url()).hostname in LOCAL_HOSTS
-        return local or bool(super().return_ok_secure(cookie, request))
-
-
 def _opener() -> urllib.request.OpenerDirector:
-    jar = http.cookiejar.CookieJar(policy=_BrowserCookiePolicy())
-    cookies = urllib.request.HTTPCookieProcessor(jar)
-    return urllib.request.build_opener(cookies, _NoRedirect())
+    """A browser: keeps cookies, trusts only the local CA, reports redirects."""
+    cookies = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    https = urllib.request.HTTPSHandler(context=tls_context())
+    return urllib.request.build_opener(cookies, https, _NoRedirect())
 
 
 def _send(
@@ -109,9 +101,10 @@ def _claims(jwt: str) -> dict[str, Any]:
 
 
 def _assert_lifetime(tokens: dict[str, Any]) -> None:
-    """Access tokens live exactly ACCESS_TOKEN_SECONDS; expires_in is rounded down to the second."""
+    """Access tokens live ACCESS_TOKEN_SECONDS. Keycloak reads the clock separately for iat and
+    exp, so the two can be a second further apart; expires_in is rounded down to the second."""
     claims = _claims(tokens["access_token"])
-    assert claims["exp"] - claims["iat"] == ACCESS_TOKEN_SECONDS
+    assert abs(claims["exp"] - claims["iat"] - ACCESS_TOKEN_SECONDS) <= 1
     assert 0 < tokens["expires_in"] <= ACCESS_TOKEN_SECONDS
 
 
