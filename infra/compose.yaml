@@ -1,0 +1,102 @@
+# RemitOps local platform: the stores, a one-shot database setup, and the API.
+#
+#   docker compose -f infra/compose.yaml --env-file .env up -d --build
+#
+# Secrets come from the repository's .env (git-ignored) and are passed to each service by name:
+# no service receives the whole file, so the API never holds the administrator's credentials.
+# Every port is published on 127.0.0.1 only, and every image is pinned by digest.
+
+name: remitops
+
+# Settings every RemitOps process needs (the API, and Alembic in the setup service).
+x-remitops-env: &remitops-env
+  REMITOPS_ENV: local
+  REMITOPS_LOG_LEVEL: ${REMITOPS_LOG_LEVEL:-INFO}
+  REMITOPS_DB__APP_URL: postgresql+psycopg://remitops_app:${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}@postgres:5432/postgres
+  REMITOPS_DB__MIGRATOR_URL: postgresql+psycopg://remitops_migrator:${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}@postgres:5432/postgres
+  REMITOPS_REDIS__CORE_URL: redis://redis-core:6379/0
+  REMITOPS_REDIS__CACHE_URL: redis://redis-cache:6379/0
+  REMITOPS_GRAPH__URI: bolt://neo4j:7687
+  REMITOPS_GRAPH__PASSWORD: ${REMITOPS_GRAPH__PASSWORD:?set in .env}
+  # No Collector yet; the observability profile (Story 10b) turns this on.
+  REMITOPS_TELEMETRY__ENABLED: "false"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set in .env}
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+
+  # Sessions, locks and rate limits: persisted, and never evicts (losing a lock is a bug).
+  redis-core:
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: [redis-core:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  # Embeddings and retrieval results: bounded, evicts least recently used, never persisted.
+  redis-cache:
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru",
+              "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:6380:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  neo4j:
+    image: neo4j:2026.11.0-community@sha256:cc4a557fe6ca37e102b27f2955cacc761d5eb7429d1c7d44da85f3cf28f80fea
+    environment:
+      NEO4J_AUTH: neo4j/${REMITOPS_GRAPH__PASSWORD:?set in .env}
+      # Laptop-sized memory; the defaults size themselves to the whole machine.
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    ports: ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
+    volumes: [neo4j:/data]
+    healthcheck:
+      # $$ reaches the container's shell, which strips "neo4j/" to get the password.
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#neo4j/}\" 'RETURN 1' >/dev/null"]
+      interval: 5s
+      start_period: 30s
+      retries: 30
+
+  # Runs once: the bootstrap as administrator (roles, schema), then migrations as the migrator.
+  setup:
+    image: remitops-api:dev
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["sh", "-c", "python -m remitops.core.db_bootstrap && alembic upgrade head"]
+    environment:
+      <<: *remitops-env
+      REMITOPS_BOOTSTRAP_ADMIN_URL: postgresql+psycopg://postgres:${POSTGRES_ADMIN_PASSWORD:?set in .env}@postgres:5432/postgres
+      REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD: ${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}
+      REMITOPS_BOOTSTRAP_APP_PASSWORD: ${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    image: remitops-api:dev
+    build: { context: .., dockerfile: Dockerfile }
+    environment: *remitops-env
+    ports: ["127.0.0.1:8001:8000"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis-core: { condition: service_healthy }
+      redis-cache: { condition: service_healthy }
+      neo4j: { condition: service_healthy }
+
+volumes:
+  postgres: {}
+  redis-core: {}
+  neo4j: {}
