@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 
 from remitops import __version__
 from remitops.api.health import router as health_router
+from remitops.api.health import warm_up
 from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
@@ -48,6 +49,8 @@ def create_app(
         else:
             app.state.checks = dict(checks)
         try:
+            # Open and pool a connection to every store before serving; never fails startup.
+            await warm_up(app.state.checks)
             yield
         finally:
             if resources is not None:
