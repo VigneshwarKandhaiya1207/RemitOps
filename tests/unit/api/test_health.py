@@ -57,6 +57,7 @@ def test_readyz_times_out_a_hanging_check(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(health, "CHECK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(health, "WARM_UP_TIMEOUT_SECONDS", 0.05)  # startup runs the check too
     with TestClient(create_app(settings, checks={"postgres": hang})) as client:
         response = client.get("/readyz")
 
