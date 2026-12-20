@@ -19,6 +19,7 @@ ROLES = {"viewer", "responder", "service_owner", "change_approver", "auditor", "
 TEAMS = {"payments", "storefront", "platform"}
 BFF = "remitops-bff"
 SERVICE_CLIENTS = ("remitops-simulator", "remitops-worker")
+APP_ORIGIN = "https://remitops.localhost"
 # A Keycloak import placeholder, filled from an environment variable: ${REMITOPS_...}
 PLACEHOLDER = re.compile(r"^\$\{REMITOPS_[A-Z0-9_]+\}$")
 
@@ -125,10 +126,13 @@ def test_bff_uses_only_the_authorization_code_flow_with_pkce() -> None:
     assert bff["serviceAccountsEnabled"] is False
 
 
-def test_bff_redirects_only_to_exact_uris() -> None:
-    uris = client(BFF)["redirectUris"]
-    assert uris
-    assert not any("*" in uri for uri in uris)
+def test_bff_redirects_only_to_its_https_callback() -> None:
+    # Exactly one URI, over HTTPS, no wildcard: a code can only ever be sent to the app.
+    assert client(BFF)["redirectUris"] == [f"{APP_ORIGIN}/auth/callback"]
+
+
+def test_bff_logout_returns_only_to_the_app() -> None:
+    assert client(BFF)["attributes"]["post.logout.redirect.uris"] == f"{APP_ORIGIN}/"
 
 
 def test_bff_tokens_carry_the_teams_claim() -> None:

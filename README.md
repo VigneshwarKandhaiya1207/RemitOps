@@ -26,6 +26,7 @@ An agent that investigates incidents for people with different permissions must 
 - **Postgres on Supabase or locally**, safe behind a transaction pooler: a least-privilege application role, a separate schema-owner role used only for migrations, and a dedicated schema the Supabase Data API cannot reach ([ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md)). Alembic migrations refuse to run as any other role.
 - **Local platform** in Docker Compose: Postgres with pgvector, two Redis instances (state and cache), Neo4j, a one-shot database setup, and the API in a non-root container. Images pinned by digest; ports on `127.0.0.1` only.
 - **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
+- **Edge**: Traefik as the only public entrance, serving `https://remitops.localhost` (the app) and `https://auth.remitops.localhost` (Keycloak) with TLS 1.2+ and strict SNI, security headers (HSTS, a strict Content-Security-Policy and others), no server-software headers, a 1 MB request body limit, and health probes kept off the public side. Certificates come from a local CA that is name-constrained to `*.localhost`, so its key could not be used for any real site.
 - **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
@@ -41,6 +42,12 @@ uv sync                           # Python 3.12 and every dependency, from uv.lo
 uv run pre-commit install         # run the checks on every commit
 ```
 
+Browsers resolve every `*.localhost` name to your own machine, but most other tools (Python, the tests) do not. Add the two host names to your hosts file once (`C:\Windows\System32\drivers\etc\hosts` on Windows, as administrator; `/etc/hosts` elsewhere). It affects only these two names:
+
+```
+127.0.0.1  remitops.localhost auth.remitops.localhost
+```
+
 Every Compose command needs the file **and** `--env-file .env` (Compose would otherwise look for `.env` next to the compose file, in `infra/`, and stop on the first missing variable). Two shell functions save the typing; add them to `~/.bashrc` if you like:
 
 ```bash
@@ -51,10 +58,19 @@ dco() { docker compose -f infra/compose.yaml -f infra/compose.observability.yaml
 Start the platform, then check it is ready:
 
 ```bash
-dc up -d --build                  # stores, then setup (roles, schema, migrations), then the API
+dc up -d --build --wait           # certificates, stores, Keycloak, setup, the API, the edge
 curl -s http://127.0.0.1:8001/readyz
 # {"status":"ok","checks":{"neo4j":"ok","postgres":"ok","redis_cache":"ok","redis_core":"ok"}}
 ```
+
+The app is served at <https://remitops.localhost> and Keycloak at <https://auth.remitops.localhost>, with a certificate from the local CA. The CA certificate is exported to `infra/tls/export/remitops-local-ca.crt` (its key never leaves its Docker volume). Until you trust it, browsers show a warning; to trust it for your Windows user only:
+
+```bash
+certutil -user -addstore Root infra/tls/export/remitops-local-ca.crt
+# to remove it: certutil -user -delstore Root "RemitOps local development CA"
+```
+
+The CA can only vouch for `*.localhost` names. Deleting the `tls` volume (`down -v`) creates a new CA, which you would trust again. Health probes are not public: they answer only on the operator port, `127.0.0.1:8001`.
 
 With traces: start with `dco` instead of `dc`, open Jaeger at <http://127.0.0.1:16686>, choose the service `remitops-api`, and find the trace of a `/readyz` request. Every API log line carries its `trace_id`, so you can also paste one from `dco logs api` into Jaeger's search box.
 
@@ -64,7 +80,7 @@ Stop with `dc down` (or `dco down`); add `-v` to delete the data volumes as well
 
 ### Identity (Keycloak)
 
-Keycloak runs at <http://localhost:8080> with the `remitops` realm imported from [`infra/keycloak/realm-remitops.json`](infra/keycloak/realm-remitops.json). Every demo user's password is `REMITOPS_KEYCLOAK_DEMO_PASSWORD` from your `.env`.
+Keycloak runs at <https://auth.remitops.localhost> with the `remitops` realm imported from [`infra/keycloak/realm-remitops.json`](infra/keycloak/realm-remitops.json). Every demo user's password is `REMITOPS_KEYCLOAK_DEMO_PASSWORD` from your `.env`.
 
 | User | Role | Team |
 |---|---|---|
@@ -76,8 +92,8 @@ Keycloak runs at <http://localhost:8080> with the `remitops` realm imported from
 | `aria.auditor` | auditor | |
 | `adam.admin` | admin | |
 
-- Account console (sign in as a demo user): <http://localhost:8080/realms/remitops/account>
-- Admin console: <http://localhost:8080/admin>, user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`
+- Account console (sign in as a demo user): <https://auth.remitops.localhost/realms/remitops/account>
+- Admin console: <https://auth.remitops.localhost/admin>, user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`
 
 The realm is imported on first start only; Keycloak keeps an existing realm. After changing the realm file, recreate Keycloak's database: `dc rm -sf keycloak keycloak-db && docker volume rm remitops_keycloak-db && dc up -d --wait`.
 
@@ -111,16 +127,18 @@ docker rm -f remitops-pg-it         # when you are done
 
 Without `REMITOPS_TEST_ADMIN_URL` the integration tests are skipped, not failed. CI always runs them.
 
-**Platform smoke tests** check the running stack from the outside, over HTTP: liveness, readiness of every dependency, the trace path, and Keycloak (which flows each client may use, and what a demo user's tokens contain). Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
+**Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public) and Keycloak (which flows each client may use, and what a demo user's tokens contain). HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 
 ```bash
 dco up -d --build --wait
 export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)   # client secrets, demo password
-REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
-  REMITOPS_KEYCLOAK_URL=http://localhost:8080 uv run pytest -m platform -v      # 12 passed
+REMITOPS_TLS_CA=infra/tls/export/remitops-local-ca.crt \
+  REMITOPS_APP_URL=https://remitops.localhost REMITOPS_KEYCLOAK_URL=https://auth.remitops.localhost \
+  REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
+  uv run pytest -m platform -v      # 23 passed
 ```
 
-A test whose URL variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests. The `export` line takes only the Keycloak variables from `.env`, not the whole file.
+A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests. The `export` line takes only the Keycloak variables from `.env`, not the whole file.
 
 **Secret scan of the full history**, as CI runs it:
 
@@ -133,6 +151,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/repo" \
 ## Windows notes
 
 - **Running uvicorn directly on Windows**: add `--loop asyncio:SelectorEventLoop`. Uvicorn uses the Proactor event loop on Windows, which the async Postgres driver does not support. Not needed in Docker or WSL.
+- **curl in Git Bash** uses Windows' own TLS library (Schannel), which trusts only the Windows certificate store and ignores `--cacert` for the local CA. Trust the CA as shown above, or check HTTPS with `openssl s_client` or Python.
 - **Git Bash rewrites paths** such as `/repo` in Docker arguments into Windows paths; prefix the command with `MSYS_NO_PATHCONV=1`, as above.
 - Line endings are normalised to LF by `.gitattributes` and a pre-commit hook, so a Windows checkout produces no spurious diffs.
 

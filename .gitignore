@@ -12,3 +12,6 @@ dist/
 .coverage
 *.egg-info/
 build/
+
+# The local CA certificate exported by the certs service (keys never leave its Docker volume).
+infra/tls/export/

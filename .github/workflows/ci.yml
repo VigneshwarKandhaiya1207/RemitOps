@@ -111,6 +111,11 @@ jobs:
         with:
           enable-cache: true
 
+      # The edge's host names, as a developer sets them up (README). Without this, resolving
+      # them would depend on the runner's DNS configuration.
+      - name: Host names for the edge
+        run: echo "127.0.0.1 remitops.localhost auth.remitops.localhost" | sudo tee -a /etc/hosts
+
       # The local defaults: values containing "change-me" are accepted only when REMITOPS_ENV
       # is local, which is what Compose sets. Nothing here is a real secret.
       - name: Configuration from the template
@@ -129,7 +134,10 @@ jobs:
         env:
           REMITOPS_PLATFORM_URL: http://127.0.0.1:8001
           REMITOPS_JAEGER_URL: http://127.0.0.1:16686
-          REMITOPS_KEYCLOAK_URL: http://localhost:8080
+          REMITOPS_APP_URL: https://remitops.localhost
+          REMITOPS_KEYCLOAK_URL: https://auth.remitops.localhost
+          # The CA the certs service just issued: HTTPS is verified, never switched off.
+          REMITOPS_TLS_CA: infra/tls/export/remitops-local-ca.crt
 
       - name: Service status and logs
         if: failure()
