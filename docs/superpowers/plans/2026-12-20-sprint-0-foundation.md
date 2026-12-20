@@ -1181,6 +1181,8 @@ git commit -m "feat(db): add Alembic baseline enabling vector and pgcrypto"
 
 ### Task 9: Local platform with Docker Compose
 
+> **Superseded during delivery.** What was built differs from this task: core services plus a one-shot `setup` (bootstrap, then migrations) in `infra/compose.yaml`; traces through the OTel Collector into **Jaeger** (not Tempo and Grafana) in the overlay `infra/compose.observability.yaml`; Keycloak, Traefik, Prometheus, Grafana and Loki moved to the stories that first use them (see the roadmap). The text below is kept as the original plan.
+
 **Files:**
 - Create: `infra/compose.yaml`, `infra/otel/collector.yaml`, `infra/tempo/tempo.yaml`, `infra/prometheus/prometheus.yaml`, `infra/grafana/provisioning/datasources/datasources.yaml`, `infra/traefik/dynamic.yaml`, `Dockerfile`, `.dockerignore`
 

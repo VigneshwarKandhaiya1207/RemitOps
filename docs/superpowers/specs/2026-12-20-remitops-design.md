@@ -574,7 +574,7 @@ Recorded responses: the model gateway can run in `record` or `replay` mode, keye
 
 ## 17. Local environment
 
-`docker compose up` starts Traefik, Neo4j, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Prometheus, Tempo, Loki, Grafana and the web dev server. Supabase is reached by URL; without one, the local pgvector container is used. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
+`docker compose up` starts Traefik, Neo4j, the API, workers (one per queue), beat, Flower, the simulator, Keycloak and its Postgres, Redis core and Redis cache, the OTel Collector, Jaeger, Prometheus, Loki, Grafana and the web dev server. Supabase is reached by URL; without one, the local pgvector container is used. A `make bootstrap` target runs migrations, loads the policy, ingests a small source set and seeds the simulator.
 
 Everything is served on `https://remitops.localhost` through Traefik with a local certificate, so Secure cookies and SameSite rules behave as they would in a real deployment.
 

@@ -1,0 +1,46 @@
+# Observability overlay: traces from the API, through the OpenTelemetry Collector, into Jaeger.
+#
+#   docker compose -f infra/compose.yaml -f infra/compose.observability.yaml --env-file .env up -d
+#
+# An overlay rather than a profile, because it must also change the API's settings (telemetry on,
+# pointed at the Collector); a profile can only add services. Without this file, the core stack
+# runs exactly as before. Jaeger's UI: http://127.0.0.1:16686
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83
+    # The image reads this path by default and runs as UID 10001.
+    volumes: ["./otel/collector.yaml:/etc/otelcol/config.yaml:ro"]
+    # Published so the API can also send traces when it runs on the host (uvicorn).
+    ports: ["127.0.0.1:4317:4317", "127.0.0.1:4318:4318"]
+    depends_on:
+      jaeger: { condition: service_started }
+
+  # Runs once, as root, only to hand the new volume to Jaeger's user: a fresh volume is owned by
+  # root and Jaeger (UID 10001) could not write to it. This is the fix Jaeger documents.
+  jaeger-volume-init:
+    image: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+    command: ["chown", "-R", "10001:10001", "/badger"]
+    volumes: [jaeger:/badger]
+    restart: "no"
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    volumes:
+      - ./jaeger/config.yaml:/etc/jaeger/config.yaml:ro
+      - jaeger:/badger
+    ports: ["127.0.0.1:16686:16686"]
+    depends_on:
+      jaeger-volume-init: { condition: service_completed_successfully }
+
+  # Merged into the API defined in compose.yaml: switch telemetry on, send to the Collector.
+  api:
+    environment:
+      REMITOPS_TELEMETRY__ENABLED: "true"
+      REMITOPS_TELEMETRY__OTLP_ENDPOINT: http://otel-collector:4317
+    depends_on:
+      otel-collector: { condition: service_started }
+
+volumes:
+  jaeger: {}

@@ -278,7 +278,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | ID | Requirement | Priority |
 |---|---|---|
 | OBS-1 | Every service exports traces, metrics and logs over OTLP to an OpenTelemetry Collector. Requests carry a correlation ID across API, workers and simulator. | P0 |
-| OBS-2 | Prometheus for metrics, Tempo for traces, Loki for logs, Grafana for dashboards. Dashboards are provisioned from files in the repo. | P0 |
+| OBS-2 | Jaeger for traces (its own UI), Prometheus for metrics, Loki for logs, Grafana for metric and log dashboards. Every signal goes through the OTel Collector, so a backend can be replaced without touching the application. Dashboards are provisioned from files in the repo. | P0 |
 | OBS-3 | Model calls produce GenAI spans with token and cost attributes. No prompt or response content is exported unless explicitly enabled. Attributes are PII-safe. | P0 |
 | OBS-4 | Dashboards cover: API SLOs, queue depth and task latency, agent outcomes, tool denials, guardrail triggers, evidence-gate abstentions, cache hit rate, pending approvals, cost per incident and per provider. | P0 |
 | OBS-5 | Flower shows live Celery queues and workers, behind authentication. | P0 |
@@ -384,7 +384,7 @@ Built in phases over roughly 2 to 3 weeks. **Every phase ends with a review gate
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Neo4j, Keycloak with its Postgres, Traefik, OTel Collector, Prometheus, Tempo, Loki, Grafana), Supabase connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Grafana. |
+| **0. Foundation** | Repo structure, pydantic-settings, Docker Compose (Redis core and cache, Neo4j, Keycloak with its Postgres, Traefik, OTel Collector, Jaeger, Prometheus, Loki, Grafana), Supabase connection, Alembic baseline, CI with Ruff, mypy and pytest, ADR template. | `docker compose up` is healthy. CI is green. A trace from a health endpoint appears in Jaeger. |
 | **1. Identity and policy** | Keycloak realm as code, BFF login, refresh, logout and back-channel logout, Redis sessions, CSRF, route-level RBAC, policy engine with `policy.yaml`, hash-chained audit log. | All AUTH and AUTHZ-1/2 tests pass. Revocation test passes. Audit chain verifies. |
 | **2. Data and knowledge** | Full schema with RLS, ingestion workers with priority queues and Flower, licensed source fetchers, chunking, redaction, pluggable embeddings, hybrid search, evidence gate, ACL-aware caching, ontology and ontology-guided extraction, graph projection, GraphRAG retrieval. | Retrieval under RLS returns only permitted chunks. First retrieval and abstention numbers recorded. |
 | **3. Simulator and incidents** | Ops simulator (CMDB, topology, metrics, logs, changes, actions, seeded scenarios), signed alert webhook, incident creation and dedupe. | A seeded scenario produces a signed alert and an incident, end to end. |
