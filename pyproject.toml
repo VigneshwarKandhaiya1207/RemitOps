@@ -65,8 +65,12 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["integration: needs the docker compose services"]
-addopts = "-m 'not integration'"
+markers = [
+  "integration: needs a throwaway local Postgres (REMITOPS_TEST_ADMIN_URL)",
+  "platform: smoke tests against the running stack over HTTP (REMITOPS_PLATFORM_URL)",
+]
+# Plain `pytest` runs the unit tests only; select the others with -m integration or -m platform.
+addopts = "-m 'not integration and not platform'"
 
 # Architecture rules, checked by `uv run lint-imports` locally and in CI.
 [tool.importlinter]

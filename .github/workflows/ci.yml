@@ -1,5 +1,6 @@
 # Continuous integration: every pull request and every push to main runs the same
-# checks a developer runs locally. Branch protection on main requires the `checks` job.
+# checks a developer runs locally. Branch protection on main requires the `checks` job
+# (and, once it has run green on main, the `platform` job).
 name: ci
 
 on:
@@ -89,3 +90,48 @@ jobs:
         run: uv run pytest -m integration
         env:
           REMITOPS_TEST_ADMIN_URL: postgresql+psycopg://postgres:ci-only-admin-pw@localhost:5433/postgres
+
+  # The whole platform as a user runs it: the image is built, Compose starts every service
+  # with the observability overlay, and smoke tests check it from the outside over HTTP,
+  # including the trace path into Jaeger. Runs in parallel with `checks`.
+  platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE: docker compose -f infra/compose.yaml -f infra/compose.observability.yaml --env-file .env
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      # The local defaults: values containing "change-me" are accepted only when REMITOPS_ENV
+      # is local, which is what Compose sets. Nothing here is a real secret.
+      - name: Configuration from the template
+        run: cp .env.example .env
+
+      # --wait returns once every service is healthy and the one-shot services have exited 0.
+      - name: Start the platform
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
+
+      - name: Smoke tests
+        run: uv run pytest -m platform -v
+        env:
+          REMITOPS_PLATFORM_URL: http://127.0.0.1:8001
+          REMITOPS_JAEGER_URL: http://127.0.0.1:16686
+
+      - name: Service status and logs
+        if: failure()
+        run: |
+          $COMPOSE ps --all
+          $COMPOSE logs --no-color --timestamps
+
+      - name: Stop the platform
+        if: always()
+        run: $COMPOSE down --volumes
