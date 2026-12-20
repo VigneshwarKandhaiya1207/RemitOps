@@ -1,0 +1,36 @@
+# OpenTelemetry Collector: receives the API's spans over OTLP and forwards them to Jaeger.
+#
+# The core distribution holds only what this needs (OTLP in, memory limiter, batch, OTLP out).
+# Applications talk to the Collector, never to Jaeger directly, so the trace backend can change
+# without touching any application.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # First in every pipeline: under a burst of spans, refuse data instead of running out of memory.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  # Send spans in batches rather than one network call per span.
+  batch: {}
+
+exporters:
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      # Plain gRPC on the private Compose network; TLS arrives with the edge in Sprint 1.
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/jaeger]

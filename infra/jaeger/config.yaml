@@ -1,0 +1,50 @@
+# Jaeger v2 (all-in-one): stores traces and serves the UI on port 16686.
+#
+# Jaeger v2 is itself built on the OpenTelemetry Collector, so this file has the Collector's
+# shape: receivers, exporters, extensions, pipelines. Spans arrive only from our Collector.
+# Storage is Badger, an embedded key-value store on a volume: single node, survives restarts.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        # Jaeger listens on localhost by default, which is unreachable from other containers.
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: traces
+
+extensions:
+  jaeger_storage:
+    backends:
+      traces:
+        badger:
+          directories:
+            keys: /badger/keys
+            values: /badger/values
+          ephemeral: false
+          ttl:
+            # A laptop does not need traces older than a few days.
+            spans: 72h
+
+  jaeger_query:
+    storage:
+      traces: traces
+    http:
+      endpoint: 0.0.0.0:16686
+
+  healthcheckv2:
+    use_v2: true
+    http:
+
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    logs:
+      level: info
+      encoding: json
