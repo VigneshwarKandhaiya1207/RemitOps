@@ -19,16 +19,27 @@ class _Group(BaseModel):
 
 class DatabaseSettings(_Group):
     app_url: SecretStr
-    migrator_url: SecretStr
+    # Only Alembic needs the migrator, which owns the schema. Processes that do not migrate (the
+    # API, workers) are started without it, so they never hold the schema owner's credentials.
+    migrator_url: SecretStr | None = None
     pool_size: int = Field(default=5, ge=1, le=50)
     statement_timeout_ms: int = Field(default=15_000, ge=100)
 
     @field_validator("app_url", "migrator_url")
     @classmethod
-    def _psycopg_driver(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().startswith("postgresql+psycopg://"):
+    def _psycopg_driver(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().startswith("postgresql+psycopg://"):
             raise ValueError("database URLs must start with postgresql+psycopg://")
         return value
+
+    def require_migrator_url(self) -> SecretStr:
+        """The migrator's URL, for code that migrates. Fails with the variable to set."""
+        if self.migrator_url is None:
+            raise RuntimeError(
+                "REMITOPS_DB__MIGRATOR_URL is not set: migrations run as the migrator "
+                "and need its URL"
+            )
+        return self.migrator_url
 
 
 class RedisSettings(_Group):

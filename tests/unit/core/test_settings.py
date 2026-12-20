@@ -93,3 +93,23 @@ def test_placeholder_secret_rejected_outside_local(
 def test_placeholder_secret_allowed_locally(env: pytest.MonkeyPatch) -> None:
     env.setenv("REMITOPS_GRAPH__PASSWORD", "change-me-local-only")
     assert load().env == "local"
+
+
+def test_migrator_url_is_optional_for_processes_that_do_not_migrate(
+    env: pytest.MonkeyPatch,
+) -> None:
+    # The API must be able to run without the schema owner's credentials.
+    env.delenv("REMITOPS_DB__MIGRATOR_URL")
+    assert load().db.migrator_url is None
+
+
+def test_requiring_a_missing_migrator_url_names_the_variable(env: pytest.MonkeyPatch) -> None:
+    env.delenv("REMITOPS_DB__MIGRATOR_URL")
+    with pytest.raises(RuntimeError, match="REMITOPS_DB__MIGRATOR_URL is not set"):
+        load().db.require_migrator_url()
+
+
+def test_migrator_url_is_still_validated_when_set(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_DB__MIGRATOR_URL", "postgresql://mig:pw@localhost/remitops")
+    with pytest.raises(ValidationError, match=r"postgresql\+psycopg://"):
+        load()
