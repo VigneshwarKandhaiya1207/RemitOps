@@ -113,3 +113,73 @@ def test_migrator_url_is_still_validated_when_set(env: pytest.MonkeyPatch) -> No
     env.setenv("REMITOPS_DB__MIGRATOR_URL", "postgresql://mig:pw@localhost/remitops")
     with pytest.raises(ValidationError, match=r"postgresql\+psycopg://"):
         load()
+
+
+# --- Sessions --------------------------------------------------------------------------------
+
+# 43 base64url characters: exactly 32 bytes, as secrets.token_urlsafe(32) produces.
+SESSION_KEY = "Vh3_x0fL2mQ9sT7wYb1cN5dR8gJ4kE6aZpU0iO3lH2s"  # gitleaks:allow (made up)
+
+
+def test_session_settings_are_optional_for_processes_without_logins(
+    env: pytest.MonkeyPatch,
+) -> None:
+    # Migrations and workers never hold the key that decrypts users' tokens.
+    assert load().session is None
+
+
+def test_requiring_missing_session_settings_names_the_variable(env: pytest.MonkeyPatch) -> None:
+    with pytest.raises(RuntimeError, match="REMITOPS_SESSION__ENCRYPTION_KEY is not set"):
+        load().require_session()
+
+
+def test_session_settings_load_with_defaults(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", SESSION_KEY)
+
+    session = load().require_session()
+
+    assert len(session.key_bytes()) == 32
+    assert session.idle_timeout_seconds == 30 * 60
+    assert session.absolute_timeout_seconds == 8 * 60 * 60
+    assert session.cookie_name == "__Host-remitops_session"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [SESSION_KEY[:-1], SESSION_KEY + "AAAA", "not base64 at all!!", ""],
+    ids=["31-bytes", "35-bytes", "not-base64", "empty"],
+)
+def test_session_key_must_be_32_bytes_of_base64url(env: pytest.MonkeyPatch, key: str) -> None:
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", key)
+    with pytest.raises(ValidationError, match="32 random bytes"):
+        load()
+
+
+def test_session_key_errors_do_not_echo_the_key(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", SESSION_KEY[:-1])
+    with pytest.raises(ValidationError) as error:
+        load()
+    assert SESSION_KEY[:-1] not in str(error.value)
+
+
+def test_idle_timeout_cannot_exceed_absolute_timeout(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", SESSION_KEY)
+    env.setenv("REMITOPS_SESSION__IDLE_TIMEOUT_SECONDS", "7200")
+    env.setenv("REMITOPS_SESSION__ABSOLUTE_TIMEOUT_SECONDS", "3600")
+    with pytest.raises(ValidationError, match="idle timeout"):
+        load()
+
+
+def test_session_cookie_name_must_keep_the_host_prefix(env: pytest.MonkeyPatch) -> None:
+    # __Host- makes browsers refuse the cookie unless it is Secure, host-only and Path=/.
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", SESSION_KEY)
+    env.setenv("REMITOPS_SESSION__COOKIE_NAME", "remitops_session")
+    with pytest.raises(ValidationError, match="__Host-"):
+        load()
+
+
+def test_placeholder_session_key_rejected_outside_local(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_ENV", "ci")
+    env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", "change-me-local-only-session-encryption-key")
+    with pytest.raises(ValidationError, match="placeholder"):
+        load()

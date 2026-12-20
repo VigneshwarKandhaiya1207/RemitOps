@@ -22,8 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    # A throwaway Postgres for the integration tests. The image is pinned by digest, like the
-    # actions below; it is the image the tests were verified against locally (pg17 tag).
+    # A throwaway Postgres and Redis for the integration tests. Images are pinned by digest, like
+    # the actions below; they are the images the tests were verified against locally.
     services:
       postgres:
         image: pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
@@ -33,6 +33,16 @@ jobs:
           - 5433:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      # The session store tests empty this database; nothing else uses it.
+      redis:
+        image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports:
+          - 6381:6379
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
@@ -90,6 +100,7 @@ jobs:
         run: uv run pytest -m integration
         env:
           REMITOPS_TEST_ADMIN_URL: postgresql+psycopg://postgres:ci-only-admin-pw@localhost:5433/postgres
+          REMITOPS_TEST_REDIS_URL: redis://localhost:6381/0
 
   # The whole platform as a user runs it: the image is built, Compose starts every service
   # with the observability overlay, and smoke tests check it from the outside over HTTP,

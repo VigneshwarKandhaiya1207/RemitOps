@@ -28,7 +28,7 @@ An agent that investigates incidents for people with different permissions must 
 - **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
 - **Edge**: Traefik as the only public entrance, serving `https://remitops.localhost` (the app) and `https://auth.remitops.localhost` (Keycloak) with TLS 1.2+ and strict SNI, security headers (HSTS, a strict Content-Security-Policy and others), no server-software headers, a 1 MB request body limit, and health probes kept off the public side. Certificates come from a local CA that is name-constrained to `*.localhost`, so its key could not be used for any real site.
 - **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
-- **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
+- **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres and Redis, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
 
@@ -115,17 +115,20 @@ uv run lint-imports
 uv run pytest tests/unit
 ```
 
-**Integration tests** need a Postgres they are allowed to destroy: they create and drop roles and schemas. Use a separate container (port 5434), never the Compose database or Supabase; the tests refuse any host that is not on this machine.
+**Integration tests** need a Postgres and a Redis they are allowed to destroy: they create and drop roles and schemas, and empty the Redis database. Use separate containers (ports 5434 and 6381), never the Compose stores or Supabase; the tests refuse any host that is not on this machine.
 
 ```bash
 docker run -d --name remitops-pg-it -e POSTGRES_PASSWORD=local-admin-pw -p 127.0.0.1:5434:5432 \
   pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+docker run -d --name remitops-redis-it -p 127.0.0.1:6381:6379 \
+  redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
 export REMITOPS_TEST_ADMIN_URL=postgresql+psycopg://postgres:local-admin-pw@localhost:5434/postgres
+export REMITOPS_TEST_REDIS_URL=redis://127.0.0.1:6381/0
 uv run pytest -m integration
-docker rm -f remitops-pg-it         # when you are done
+docker rm -f remitops-pg-it remitops-redis-it   # when you are done
 ```
 
-Without `REMITOPS_TEST_ADMIN_URL` the integration tests are skipped, not failed. CI always runs them.
+Without `REMITOPS_TEST_ADMIN_URL` the Postgres tests are skipped, and without `REMITOPS_TEST_REDIS_URL` the Redis tests; skipped, not failed. CI always runs both.
 
 **Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public) and Keycloak (which flows each client may use, and what a demo user's tokens contain). HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 

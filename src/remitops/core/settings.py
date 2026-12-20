@@ -1,5 +1,7 @@
 """Typed configuration. Every process builds one Settings object at start-up and fails fast."""
 
+import base64
+import binascii
 from collections.abc import Iterator
 from functools import lru_cache
 from typing import Literal, Self
@@ -69,6 +71,49 @@ class GraphSettings(_Group):
         return value
 
 
+class SessionSettings(_Group):
+    """Server-side sessions: the key that encrypts users' tokens in Redis, and their lifetimes."""
+
+    # 32 random bytes, base64url-encoded. Generate one with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+    encryption_key: SecretStr
+    idle_timeout_seconds: int = Field(default=30 * 60, ge=60)
+    absolute_timeout_seconds: int = Field(default=8 * 60 * 60, ge=60)
+    # __Host- makes browsers refuse the cookie unless it is Secure, host-only and Path=/.
+    cookie_name: str = "__Host-remitops_session"
+
+    @field_validator("encryption_key")
+    @classmethod
+    def _key_is_32_bytes(cls, value: SecretStr) -> SecretStr:
+        if len(_decode_key(value.get_secret_value())) != 32:
+            raise ValueError("the session encryption key must be 32 random bytes, base64url")
+        return value
+
+    @field_validator("cookie_name")
+    @classmethod
+    def _host_prefix(cls, value: str) -> str:
+        if not value.startswith("__Host-"):
+            raise ValueError("the session cookie name must start with __Host-")
+        return value
+
+    @model_validator(mode="after")
+    def _idle_within_absolute(self) -> Self:
+        if self.idle_timeout_seconds > self.absolute_timeout_seconds:
+            raise ValueError("the idle timeout cannot be longer than the absolute timeout")
+        return self
+
+    def key_bytes(self) -> bytes:
+        return _decode_key(self.encryption_key.get_secret_value())
+
+
+def _decode_key(text: str) -> bytes:
+    """base64url with or without padding; b"" when the text is not base64url at all."""
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (binascii.Error, ValueError):
+        return b""
+
+
 class TelemetrySettings(_Group):
     enabled: bool = True
     otlp_endpoint: str = "http://localhost:4317"
@@ -91,6 +136,17 @@ class Settings(BaseSettings):
     redis: RedisSettings
     graph: GraphSettings
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
+    # Only processes that sign users in (the API) are given the session key.
+    session: SessionSettings | None = None
+
+    def require_session(self) -> SessionSettings:
+        """The session settings, for code that handles logins. Fails with the variable to set."""
+        if self.session is None:
+            raise RuntimeError(
+                "REMITOPS_SESSION__ENCRYPTION_KEY is not set: signing users in needs the key "
+                "that encrypts their tokens"
+            )
+        return self.session
 
     @model_validator(mode="after")
     def _no_placeholder_secrets_outside_local(self) -> Self:
