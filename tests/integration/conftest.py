@@ -29,11 +29,12 @@ from remitops.core.db_bootstrap import (
 )
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-MIGRATOR_PASSWORD = "migrator-test-pw-1"
-APP_PASSWORD = "app-test-pw-000001"
+# Test-only passwords for the throwaway database these fixtures create and destroy.
+MIGRATOR_PASSWORD = "migrator-test-pw-1"  # gitleaks:allow
+APP_PASSWORD = "app-test-pw-000001"  # gitleaks:allow
 # A non-superuser administrator, shaped like Supabase's postgres user: CREATEROLE only.
 DELEGATED_ADMIN = "remitops_test_delegated_admin"
-DELEGATED_ADMIN_PASSWORD = "delegated-admin-pw-1"
+DELEGATED_ADMIN_PASSWORD = "delegated-admin-pw-1"  # gitleaks:allow
 # The roles Supabase's Data API uses. Created here so tests can prove they can reach nothing.
 SUPABASE_API_ROLES = ("anon", "authenticated", "service_role")
 ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"

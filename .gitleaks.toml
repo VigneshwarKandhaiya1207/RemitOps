@@ -1,0 +1,26 @@
+# Secret scanning rules for gitleaks: every built-in rule, plus one for credentials in URLs.
+#
+# The built-in rules recognise provider tokens and keys (cloud, Git hosting, payment and more),
+# but have no rule for a password inside a connection URL - the most likely leak here (Supabase,
+# Redis and Neo4j URLs). gitleaks reads this file from the repository root automatically.
+
+title = "RemitOps secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "url-embedded-credentials"
+description = "A password inside a connection URL, e.g. postgresql://user:password@host"
+regex = '''[a-z][a-z0-9+.-]*://[^:/\s@'"]+:([^@\s/'"]{3,})@[^\s'"]+'''
+secretGroup = 1
+keywords = ["://"]
+
+  # Deliberate non-secrets: hosts that exist only on a developer machine, in Compose, or in
+  # tests and documentation. A real leak names a real host (for example a Supabase pooler),
+  # which is not on this list.
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''@(localhost|127\.0\.0\.1|db|h|host|cache|postgres|[a-z0-9-]+\.example|<[a-z-]+>)([:/]|$)''',
+  ]

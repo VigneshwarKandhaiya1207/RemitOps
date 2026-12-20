@@ -1,0 +1,9 @@
+# Reviewed gitleaks findings that are not secrets. Each line is one finding's fingerprint
+# (commit:file:rule:line), so it silences exactly that finding and nothing else.
+
+# Test-only password for the throwaway Postgres the integration tests create and destroy.
+c6f34bf3aaf971c1923126021e26f9e33e570491:tests/integration/conftest.py:generic-api-key:27
+bc988611cd9290ac2d9f5b250e0c917b9e3e1638:tests/integration/conftest.py:generic-api-key:26
+
+# No credential at all: a Keycloak JDBC URL in the plan holding only host, port and database.
+7884733921a7a6a76b30c2aa21f186821aa8ee45:docs/superpowers/plans/2026-12-20-sprint-0-foundation.md:generic-api-key:1181
