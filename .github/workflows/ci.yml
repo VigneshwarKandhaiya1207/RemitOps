@@ -96,7 +96,7 @@ jobs:
   # including the trace path into Jaeger. Runs in parallel with `checks`.
   platform:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       COMPOSE: docker compose -f infra/compose.yaml -f infra/compose.observability.yaml --env-file .env
 
@@ -117,14 +117,19 @@ jobs:
         run: cp .env.example .env
 
       # --wait returns once every service is healthy and the one-shot services have exited 0.
+      # Keycloak's first start (optimising for its configuration, importing the realm) is slow.
       - name: Start the platform
-        run: $COMPOSE up -d --build --wait --wait-timeout 300
+        run: $COMPOSE up -d --build --wait --wait-timeout 600
 
+      # The Keycloak tests need the client secrets and demo password Compose gave Keycloak.
       - name: Smoke tests
-        run: uv run pytest -m platform -v
+        run: |
+          export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)
+          uv run pytest -m platform -v
         env:
           REMITOPS_PLATFORM_URL: http://127.0.0.1:8001
           REMITOPS_JAEGER_URL: http://127.0.0.1:16686
+          REMITOPS_KEYCLOAK_URL: http://localhost:8080
 
       - name: Service status and logs
         if: failure()

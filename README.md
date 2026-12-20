@@ -18,7 +18,7 @@ An agent that investigates incidents for people with different permissions must 
 | 3. Tool call re-check | Every tool call is checked again, with its arguments, before it runs | Planned (S4-6) |
 | 4. Row-level security | Postgres returns only rows the user may see, whatever query runs | Planned (S2-2, S2-3) |
 
-## What exists today (Sprint 0)
+## What exists today
 
 - **API skeleton** (FastAPI): liveness `/healthz`, and readiness `/readyz` that checks Postgres, both Redis instances and Neo4j in parallel, each with a timeout; connections are warmed up at start-up.
 - **Configuration** with pydantic-settings: typed, validated at start-up, secrets never printed.
@@ -26,6 +26,7 @@ An agent that investigates incidents for people with different permissions must 
 - **Postgres on Supabase or locally**, safe behind a transaction pooler: a least-privilege application role, a separate schema-owner role used only for migrations, and a dedicated schema the Supabase Data API cannot reach ([ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md)). Alembic migrations refuse to run as any other role.
 - **Local platform** in Docker Compose: Postgres with pgvector, two Redis instances (state and cache), Neo4j, a one-shot database setup, and the API in a non-root container. Images pinned by digest; ports on `127.0.0.1` only.
 - **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
+- **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
@@ -57,7 +58,28 @@ curl -s http://127.0.0.1:8001/readyz
 
 With traces: start with `dco` instead of `dc`, open Jaeger at <http://127.0.0.1:16686>, choose the service `remitops-api`, and find the trace of a `/readyz` request. Every API log line carries its `trace_id`, so you can also paste one from `dco logs api` into Jaeger's search box.
 
+`dc` and `dco` are not interchangeable on a running stack: whichever ran last decides whether the API sends traces. Use one of them per session.
+
 Stop with `dc down` (or `dco down`); add `-v` to delete the data volumes as well.
+
+### Identity (Keycloak)
+
+Keycloak runs at <http://localhost:8080> with the `remitops` realm imported from [`infra/keycloak/realm-remitops.json`](infra/keycloak/realm-remitops.json). Every demo user's password is `REMITOPS_KEYCLOAK_DEMO_PASSWORD` from your `.env`.
+
+| User | Role | Team |
+|---|---|---|
+| `vera.viewer` | viewer | payments |
+| `rhea.responder` | responder | payments |
+| `sam.responder` | responder | storefront |
+| `owen.owner` | service_owner | payments |
+| `cora.approver` | change_approver | platform |
+| `aria.auditor` | auditor | |
+| `adam.admin` | admin | |
+
+- Account console (sign in as a demo user): <http://localhost:8080/realms/remitops/account>
+- Admin console: <http://localhost:8080/admin>, user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`
+
+The realm is imported on first start only; Keycloak keeps an existing realm. After changing the realm file, recreate Keycloak's database: `dc rm -sf keycloak keycloak-db && docker volume rm remitops_keycloak-db && dc up -d --wait`.
 
 ### Run the API outside Docker
 
@@ -89,15 +111,16 @@ docker rm -f remitops-pg-it         # when you are done
 
 Without `REMITOPS_TEST_ADMIN_URL` the integration tests are skipped, not failed. CI always runs them.
 
-**Platform smoke tests** check the running stack from the outside, over HTTP: liveness, readiness of every dependency, and the trace path. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger.
+**Platform smoke tests** check the running stack from the outside, over HTTP: liveness, readiness of every dependency, the trace path, and Keycloak (which flows each client may use, and what a demo user's tokens contain). Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 
 ```bash
 dco up -d --build --wait
+export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)   # client secrets, demo password
 REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
-  uv run pytest -m platform -v      # 4 passed
+  REMITOPS_KEYCLOAK_URL=http://localhost:8080 uv run pytest -m platform -v      # 12 passed
 ```
 
-Without `REMITOPS_JAEGER_URL` (for example after `dc up`, with no Jaeger) the two trace tests are skipped.
+A test whose URL variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests. The `export` line takes only the Keycloak variables from `.env`, not the whole file.
 
 **Secret scan of the full history**, as CI runs it:
 

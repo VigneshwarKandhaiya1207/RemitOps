@@ -1,0 +1,308 @@
+{
+  "realm": "remitops",
+  "displayName": "RemitOps",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "rememberMe": false,
+  "editUsernameAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 28800,
+  "revokeRefreshToken": true,
+  "refreshTokenMaxReuse": 0,
+  "passwordPolicy": "length(12) and passwordHistory(3) and notUsername and notEmail",
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "failureFactor": 5,
+  "waitIncrementSeconds": 60,
+  "maxFailureWaitSeconds": 900,
+  "maxDeltaTimeSeconds": 43200,
+  "quickLoginCheckMilliSeconds": 1000,
+  "minimumQuickLoginWaitSeconds": 60,
+  "roles": {
+    "realm": [
+      {
+        "name": "viewer",
+        "description": "Follows incidents for their teams and asks questions about them."
+      },
+      {
+        "name": "responder",
+        "description": "On-call engineer: investigates with operational data, proposes low or medium-risk fixes."
+      },
+      {
+        "name": "service_owner",
+        "description": "Owns services: approves medium-risk fixes, proposes high-risk fixes, for their own services only."
+      },
+      {
+        "name": "change_approver",
+        "description": "Change authority: approves medium and high-risk actions they did not propose."
+      },
+      {
+        "name": "auditor",
+        "description": "Reads everything that happened: audit log, agent traces, policy decisions. Cannot operate."
+      },
+      {
+        "name": "admin",
+        "description": "Manages users, roles and policy. Never operates on incidents."
+      }
+    ]
+  },
+  "groups": [
+    {
+      "name": "payments",
+      "path": "/payments"
+    },
+    {
+      "name": "storefront",
+      "path": "/storefront"
+    },
+    {
+      "name": "platform",
+      "path": "/platform"
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "remitops-bff",
+      "name": "RemitOps web app (BFF)",
+      "description": "The API's backend-for-frontend: signs users in and keeps their tokens server-side.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${REMITOPS_KEYCLOAK_BFF_SECRET}",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "redirectUris": [
+        "http://localhost:8001/auth/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8001/",
+        "use.refresh.tokens": "true"
+      },
+      "defaultClientScopes": [
+        "basic",
+        "profile",
+        "email",
+        "roles",
+        "acr"
+      ],
+      "optionalClientScopes": [],
+      "protocolMappers": [
+        {
+          "name": "teams",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "teams",
+            "full.path": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "remitops-simulator",
+      "name": "remitops-simulator",
+      "description": "The incident simulator, calling the API as itself (client credentials).",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${REMITOPS_KEYCLOAK_SIMULATOR_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "frontchannelLogout": false,
+      "attributes": {
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": [
+        "basic",
+        "roles"
+      ],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "remitops-worker",
+      "name": "remitops-worker",
+      "description": "Background workers, calling the API as themselves (client credentials).",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${REMITOPS_KEYCLOAK_WORKER_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "frontchannelLogout": false,
+      "attributes": {
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": [
+        "basic",
+        "roles"
+      ],
+      "optionalClientScopes": []
+    }
+  ],
+  "users": [
+    {
+      "username": "vera.viewer",
+      "firstName": "Vera",
+      "lastName": "Viewer",
+      "email": "vera.viewer@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "viewer"
+      ],
+      "groups": [
+        "/payments"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "rhea.responder",
+      "firstName": "Rhea",
+      "lastName": "Responder",
+      "email": "rhea.responder@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "responder"
+      ],
+      "groups": [
+        "/payments"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "sam.responder",
+      "firstName": "Sam",
+      "lastName": "Responder",
+      "email": "sam.responder@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "responder"
+      ],
+      "groups": [
+        "/storefront"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "owen.owner",
+      "firstName": "Owen",
+      "lastName": "Owner",
+      "email": "owen.owner@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "service_owner"
+      ],
+      "groups": [
+        "/payments"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "cora.approver",
+      "firstName": "Cora",
+      "lastName": "Approver",
+      "email": "cora.approver@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "change_approver"
+      ],
+      "groups": [
+        "/platform"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "aria.auditor",
+      "firstName": "Aria",
+      "lastName": "Auditor",
+      "email": "aria.auditor@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "auditor"
+      ],
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "adam.admin",
+      "firstName": "Adam",
+      "lastName": "Admin",
+      "email": "adam.admin@remitops.example",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "admin"
+      ],
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${REMITOPS_KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}
