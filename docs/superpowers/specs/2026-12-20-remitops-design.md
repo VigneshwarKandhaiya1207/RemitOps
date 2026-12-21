@@ -146,17 +146,17 @@ version: "2026-12-20.1"
 roles:
   viewer:          { capabilities: [incident.read, runbook.read, chat.use] }
   responder:       { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
-                     propose: { max_risk: medium } }
+                     propose: { max_risk: medium, scope: any_service } }
   service_owner:   { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
                      propose: { max_risk: high, scope: owned_services },
                      approve: { risks: [low, medium], scope: owned_services } }
   change_approver: { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
-                     approve: { risks: [low, medium, high] } }
+                     approve: { risks: [low, medium, high], scope: any_service } }
   auditor:         { capabilities: [incident.read, runbook.read, chat.use, telemetry.read, audit.read] }
   admin:           { capabilities: [audit.read, admin.users, admin.policy] }
 
 agents:                       # agent ceilings
-  chat:     { capabilities: [incident.read, runbook.read, telemetry.read], propose: none }
+  chat:     { capabilities: [incident.read, runbook.read, telemetry.read] }
   workflow: { capabilities: [incident.read, runbook.read, telemetry.read], propose: { max_risk: high } }
 
 tools:
@@ -184,7 +184,7 @@ invariants:                   # also hard-coded; listed here for readers
   admin_never_operates: true
 ```
 
-The file is validated against a Pydantic schema at load. Every load writes a `policy_versions` row (version, SHA-256, content). A version string that already exists with a different hash fails to load.
+`scope` is required, because leaving it out must not mean "every service". An agent has no `approve` and at most `low` in `autonomy`; a file that says otherwise does not load. The file is validated against a Pydantic schema at load; unknown names, missing parts and duplicate YAML entries refuse the whole file. Every load writes a `policy_versions` row (version, SHA-256, content). A version string that already exists with a different hash fails to load.
 
 ### 5.2 Decision functions
 

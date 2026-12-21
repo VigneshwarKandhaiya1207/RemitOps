@@ -21,6 +21,7 @@ dependencies = [
   "cryptography>=44",
   "httpx2>=2.18.1",
   "pyjwt[crypto]>=2.10",
+  "pyyaml>=6.0",
 ]
 
 [dependency-groups]
@@ -31,7 +32,7 @@ dev = [
   "mypy>=1.13",
   "import-linter>=2.1",
   "pre-commit>=4.0",
-  "pyyaml>=6.0",
+  "types-pyyaml>=6.0.12.20261220",
 ]
 
 [build-system]
