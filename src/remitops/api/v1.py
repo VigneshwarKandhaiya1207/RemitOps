@@ -1,14 +1,19 @@
 """/api/v1: everything the web UI calls. No route here can be reached without a session.
 
+Each route also says who may call it (api/permissions.py), or the API does not start.
+
 GET routes skip the CSRF check (identity/csrf.py), so they must never change anything.
 """
 
-from typing import Annotated
+import json
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
+from remitops.api.permissions import any_signed_in_user, requires
 from remitops.api.session import SignedIn, csrf_token, signed_in
+from remitops.harness.policy_file import LoadedPolicy
 
 # On the router, not on each route: a route added later cannot forget it.
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(signed_in)])
@@ -21,7 +26,7 @@ class Me(BaseModel):
     csrf_token: str  # the UI keeps it in memory and sends it as X-CSRF-Token with every change
 
 
-@router.get("/me")
+@router.get("/me", dependencies=[any_signed_in_user])
 async def me(user: SignedIn, token: Annotated[str, Depends(csrf_token)]) -> Me:
     """Who is signed in, with the roles and teams as of the last refresh."""
     return Me(
@@ -29,4 +34,21 @@ async def me(user: SignedIn, token: Annotated[str, Depends(csrf_token)]) -> Me:
         roles=sorted(user.roles),
         teams=sorted(user.teams),
         csrf_token=token,
+    )
+
+
+class ActivePolicy(BaseModel):
+    version: str
+    fingerprint: str  # the same as in the version history, so the two can be compared
+    rules: dict[str, Any]
+
+
+@router.get("/admin/policy", dependencies=[requires("admin.policy")])
+async def admin_policy(request: Request) -> ActivePolicy:
+    """The rules this process decides by. To read only: they change through a pull request."""
+    loaded: LoadedPolicy = request.app.state.policy
+    return ActivePolicy(
+        version=loaded.policy.version,
+        fingerprint=loaded.fingerprint,
+        rules=json.loads(loaded.content),
     )

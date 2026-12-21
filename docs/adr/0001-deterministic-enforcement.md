@@ -28,7 +28,7 @@ Enforcement is layered, so that no single mistake grants access:
 | Layer | What it enforces | Where |
 |---|---|---|
 | 0. Import contracts | Agent code cannot import the code that performs actions, serves the API or runs workers; the boundary is checked in CI | `pyproject.toml` (import-linter); in place since S0-2 |
-| 1. Route dependency | Every API route requires an authenticated user and the role the route needs | API dependency with audited 403s; S1-10 |
+| 1. Route dependency | Every API route requires an authenticated user and the permission the route names; the API does not start if a route names none | `requires(...)` in `api/permissions.py`; in place since S1-10, audited from S1-11 |
 | 2. Tool visibility | The model is only ever shown the tools the signed-in user's role allows; tools it cannot see, it cannot call | `ToolVisibilityMiddleware` (`wrap_model_call`); S4-5 |
 | 3. Tool call re-check | Each tool call is checked again against the policy, with its arguments, before it runs | `ToolGateMiddleware` (`wrap_tool_call`); S4-6 |
 | 4. Row-level security | Postgres returns only rows the user may see, whatever query runs; the user's identity is set per transaction | Postgres RLS with transaction-local settings; S2-2, S2-3 |
