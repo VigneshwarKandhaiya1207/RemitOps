@@ -135,6 +135,14 @@ def test_bff_logout_returns_only_to_the_app() -> None:
     assert client(BFF)["attributes"]["post.logout.redirect.uris"] == f"{APP_ORIGIN}/"
 
 
+def test_keycloak_tells_the_api_when_a_session_ends() -> None:
+    attributes = client(BFF)["attributes"]
+    # Inside Compose's network: the edge does not serve this path.
+    assert attributes["backchannel.logout.url"] == "http://api:8000/auth/backchannel-logout"
+    # Names the session, so only that one ends and not the user's other devices.
+    assert attributes["backchannel.logout.session.required"] == "true"
+
+
 def test_bff_tokens_carry_the_teams_claim() -> None:
     mappers = [
         m for m in client(BFF)["protocolMappers"] if m["config"].get("claim.name") == "teams"

@@ -87,8 +87,8 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 |---|---|
 | `GET /auth/login` | Creates `state`, `nonce` and a PKCE verifier, stores them, sets the login cookie, redirects to Keycloak. 503 if Keycloak is unavailable. |
 | `GET /auth/callback` | Compares `state` with the login cookie, consumes it (single use), exchanges the code, validates the ID and access tokens, ends any previous session in this browser, creates the session, sets its cookie and clears the login cookie. Every refusal is the same 400 page; the reason is only logged. |
-| `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. |
-| `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes every session of the subject. |
+| `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. Succeeds even if Keycloak is unavailable. |
+| `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes the session it names, or every session of the subject if it names none. Not served by the edge. |
 | `GET /auth/verify` | Used by Traefik ForwardAuth to protect Flower and Grafana by role. |
 | `GET /api/v1/me` | Current principal: subject, display name, roles, teams, capabilities, and the CSRF token. |
 
@@ -97,7 +97,7 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 | Key | Type | TTL | Contents |
 |---|---|---|---|
 | `login:{state}` | hash | 5 min | PKCE verifier, nonce, return URL. Deleted on first read. |
-| `sess:{sid}` | hash | idle timeout, never beyond absolute expiry | Encrypted tokens, subject, roles, teams, CSRF token, created_at, last_seen_at, absolute_expiry |
+| `sess:{sid}` | hash | idle timeout, never beyond absolute expiry | Encrypted tokens, subject, roles, teams, CSRF token, the Keycloak session it came from, created_at, last_seen_at, absolute_expiry |
 | `sess:sub:{subject}` | set | none | All live session IDs for the subject, used by back-channel logout |
 | `sess:{sid}:refresh` | string | 10 s | Refresh lock (`SET NX EX`), so two concurrent requests can't both use a single-use refresh token. Holds a random owner value; only the owner can release it. |
 | `sess:{sid}:next` | string | 30 s | After a refresh: the session's new ID, for requests that still carry the old one |
@@ -119,7 +119,11 @@ Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM t
 
 **When a refresh fails.** Only a refusal by Keycloak (`invalid_grant`) or tokens that fail verification end the session (401). If Keycloak cannot be reached, a token that is still valid keeps working; an expired one is not used and the answer is 503, with the session kept. A refresh gives up after 8 seconds, before its lock expires.
 
-**Atomic steps.** Rotation and "end every session of this subject" are Lua scripts, so a sign-out always wins against a refresh in progress. The second builds key names inside the script, which works on a single Redis server but not on Redis Cluster.
+**Signing out.** `POST /auth/logout` deletes the session first, then ends the Keycloak session with a direct call; redirecting the browser there would put the ID token in a URL. It does not go through step 2, so it also works while Keycloak is down. In the other direction, Keycloak calls `POST /auth/backchannel-logout` when a session ends there. That request has no cookie, so the signed logout token is its only authentication: besides the usual checks it must be of type `Logout`, carry the logout event and no `nonce`. The token names the Keycloak session, and only RemitOps sessions from it end; one whose origin is unknown ends too. Used tokens are not remembered, because replaying one names a session that is already over.
+
+Two limits. Disabling a user in Keycloak does not notify applications: it takes effect at the next refresh, within 5 minutes, unless the administrator also signs the user out. And Keycloak does not retry, so if the API is down at that moment, the refresh is again what ends the session.
+
+**Atomic steps.** Rotation and "end the sessions of this subject" are Lua scripts, so a sign-out always wins against a refresh in progress. The second builds key names inside the script, which works on a single Redis server but not on Redis Cluster.
 
 **What rotation does and does not do.** It limits how long a leaked session ID is useful. It does not stop someone who is actively using a stolen one, who receives the new ID like the user would; `HttpOnly`, server-side revocation and least privilege address that.
 

@@ -2,7 +2,9 @@
 
 Nothing is replaced here. Skipped unless REMITOPS_APP_URL, REMITOPS_PLATFORM_REDIS_URL,
 REMITOPS_TLS_CA and REMITOPS_KEYCLOAK_DEMO_PASSWORD are set. Redis is only ever read, so these
-tests can run against the stack you are using; the sessions they create expire on their own.
+tests can run against the stack you are using; the sessions they create expire on their own. The
+tests where Keycloak signs a user out use a temporary user, and need KEYCLOAK_ADMIN_PASSWORD and
+REMITOPS_KEYCLOAK_URL as well.
 """
 
 import json
@@ -14,6 +16,7 @@ import pytest
 from redis import Redis
 
 from remitops.identity.session import session_key
+from tests.platform._admin import TemporaryUser, temporary_user
 from tests.platform._browser import Browser, env
 
 pytestmark = pytest.mark.platform
@@ -175,3 +178,43 @@ def test_signing_out_ends_the_session_here_and_at_keycloak(app_url: str) -> None
     login_page = browser.get(start(browser, app_url))
     assert login_page.status_code == 200
     assert "kc-form-login" in login_page.text
+
+
+# --- Signed out by Keycloak ------------------------------------------------------------------
+
+
+@pytest.fixture
+def responder() -> Iterator[TemporaryUser]:
+    with temporary_user("responder") as user:
+        yield user
+
+
+def test_disabling_and_signing_out_a_user_ends_their_access_at_once(
+    app_url: str, responder: TemporaryUser
+) -> None:
+    browser = Browser()
+    browser.get(sign_in(browser, app_url, responder.username))
+
+    # Disabling alone notifies nobody: access would end at the next refresh, within 5 minutes.
+    responder.disable()
+    assert browser.get(f"{app_url}/api/v1/me").status_code == 200
+
+    responder.sign_out()
+    assert browser.get(f"{app_url}/api/v1/me").status_code == 401
+
+
+def test_ending_one_keycloak_session_leaves_the_users_other_browser_alone(
+    app_url: str, redis: Redis, responder: TemporaryUser
+) -> None:
+    phone, laptop = Browser(), Browser()
+    for browser in (phone, laptop):
+        browser.get(sign_in(browser, app_url, responder.username))
+    session_id = phone.cookie(SESSION_COOKIE)
+    assert session_id
+    keycloak_session = redis.hget(session_key(session_id), "keycloak_session")
+    assert keycloak_session
+
+    responder.end_session(keycloak_session)
+
+    assert phone.get(f"{app_url}/api/v1/me").status_code == 401
+    assert laptop.get(f"{app_url}/api/v1/me").status_code == 200

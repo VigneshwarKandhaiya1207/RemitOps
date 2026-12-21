@@ -22,7 +22,7 @@ from remitops.core.settings import OidcSettings
 from remitops.identity.login import LoginState
 from remitops.identity.oidc import OidcClient, OidcError, RefreshRefusedError
 from remitops.identity.session import Tokens
-from remitops.identity.tokens import TokenError
+from remitops.identity.tokens import LOGOUT_EVENT, TokenError
 
 ISSUER = "https://auth.remitops.localhost/realms/remitops"
 INTERNAL = "http://keycloak:8080/realms/remitops"
@@ -578,3 +578,36 @@ async def test_a_timeout_while_signing_out_is_reported() -> None:
 
     with pytest.raises(OidcError):
         await client(hang_on_logout).end_session("the-refresh-token")
+
+
+# --- Keycloak's logout token -----------------------------------------------------------------
+
+
+def logout_token(key: rsa.RSAPrivateKey, kid: str) -> str:
+    return signed(key, kid, aud=CLIENT, typ="Logout", sid="kc-1", events={LOGOUT_EVENT: {}})
+
+
+async def test_a_logout_token_signed_with_a_rotated_key_is_verified() -> None:
+    keycloak, clock = Keycloak(), Clock()
+    oidc = client(keycloak, clock)
+    await oidc.keys()  # cached: only the old key
+    clock.now += 120
+    keycloak.jwks = [jwk(NEW_KEY, "new")]
+
+    ended = await oidc.verify_logout(logout_token(NEW_KEY, "new"))
+
+    assert ended.subject == "user-1"
+    assert ended.keycloak_session == "kc-1"
+
+
+async def test_forged_logout_tokens_cannot_make_us_flood_keycloak() -> None:
+    # Anyone who reaches the route can name an unknown key. Keycloak's keys are asked for at most
+    # once more, however many such tokens arrive.
+    keycloak = Keycloak()
+    oidc = client(keycloak)
+
+    for _ in range(20):
+        with pytest.raises(TokenError):
+            await oidc.verify_logout(logout_token(NEW_KEY, "never-published"))
+
+    assert keycloak.count("/certs") <= 2

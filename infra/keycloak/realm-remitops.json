@@ -87,6 +87,8 @@
       "attributes": {
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "https://remitops.localhost/",
+        "backchannel.logout.url": "http://api:8000/auth/backchannel-logout",
+        "backchannel.logout.session.required": "true",
         "use.refresh.tokens": "true"
       },
       "defaultClientScopes": [

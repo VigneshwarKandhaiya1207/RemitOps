@@ -1,6 +1,7 @@
 """Server-side sessions in Redis. The browser holds only the session ID, never a token.
 
-    sess:{session_id}     hash: subject, roles, teams, encrypted tokens, CSRF token, timestamps.
+    sess:{session_id}     hash: subject, roles, teams, encrypted tokens, CSRF token, timestamps,
+                          and the Keycloak session it came from.
                           Its TTL is the idle timeout, never beyond the absolute expiry.
     sess:sub:{subject}    set: the subject's session IDs, so all of them can be ended at once.
     sess:{id}:next        after a refresh: the session's new ID, kept for a short handover.
@@ -59,13 +60,19 @@ redis.call('SET', KEYS[4], ARGV[2], 'EX', ARGV[4])
 return 1
 """
 
-# Reads the index and deletes in one step, so a session being rotated cannot slip through.
-_END_ALL = """
+# Ends the subject's sessions that came from one Keycloak session, or all of them if none is named.
+# A session whose origin is unknown ends too: it may be the one that was signed out. Reads the
+# index and deletes in one step, so a session being rotated cannot slip through.
+_END_FOR_SUBJECT = """
 local ended = 0
 for _, session_id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
-    ended = ended + redis.call('DEL', 'sess:' .. session_id)
+    local key = 'sess:' .. session_id
+    local origin = redis.call('HGET', key, 'keycloak_session')
+    if ARGV[1] == '' or not origin or origin == '' or origin == ARGV[1] then
+        ended = ended + redis.call('DEL', key)
+        redis.call('SREM', KEYS[1], session_id)
+    end
 end
-redis.call('DEL', KEYS[1])
 return ended
 """
 
@@ -130,6 +137,7 @@ class Session:
     csrf_token: str = field(repr=False)
     created_at: int
     absolute_expiry: int
+    keycloak_session: str | None  # the Keycloak session it came from; None if unknown
 
 
 class SessionStore:
@@ -149,11 +157,17 @@ class SessionStore:
         self._clock = clock
         self._touch = redis.register_script(_TOUCH)
         self._rotate = redis.register_script(_ROTATE)
-        self._end_all = redis.register_script(_END_ALL)
+        self._end_for_subject = redis.register_script(_END_FOR_SUBJECT)
         self._unlock = redis.register_script(_UNLOCK)
 
     async def create(
-        self, *, subject: str, roles: frozenset[str], teams: frozenset[str], tokens: Tokens
+        self,
+        *,
+        subject: str,
+        roles: frozenset[str],
+        teams: frozenset[str],
+        tokens: Tokens,
+        keycloak_session: str | None = None,
     ) -> Session:
         now = int(self._clock())
         session = Session(
@@ -165,6 +179,7 @@ class SessionStore:
             csrf_token=secrets.token_urlsafe(ID_BYTES),
             created_at=now,
             absolute_expiry=now + self._absolute,
+            keycloak_session=keycloak_session,
         )
         sid = session.session_id
         async with self._redis.pipeline(transaction=True) as pipe:
@@ -252,6 +267,7 @@ class SessionStore:
                 csrf_token=_text(data["csrf_token"]),
                 created_at=int(data["created_at"]),
                 absolute_expiry=absolute_expiry,
+                keycloak_session=_text(data.get("keycloak_session", "")) or None,
             )
         except (DecryptionError, KeyError, ValueError, TypeError):
             # Tampered, copied from another session, or incomplete: never half-use it.
@@ -275,8 +291,14 @@ class SessionStore:
             current = await self._replacement(current)
 
     async def delete_all_for_subject(self, subject: str) -> int:
-        """End every session of a subject (back-channel logout). Returns how many were live."""
-        return int(await self._end_all(keys=[subject_key(subject)]))
+        """End every session of a subject. Returns how many were live."""
+        return int(await self._end_for_subject(keys=[subject_key(subject)], args=[""]))
+
+    async def delete_by_keycloak_session(self, subject: str, keycloak_session: str) -> int:
+        """End the subject's sessions that came from this Keycloak session, or may have."""
+        return int(
+            await self._end_for_subject(keys=[subject_key(subject)], args=[keycloak_session])
+        )
 
     async def _replacement(self, session_id: str) -> str | None:
         """The ID this one was replaced by, during the handover."""
@@ -295,6 +317,7 @@ class SessionStore:
             "created_at": session.created_at,
             "last_seen_at": now,
             "absolute_expiry": session.absolute_expiry,
+            "keycloak_session": session.keycloak_session or "",
         }
 
     async def _remove(self, session_id: str, subject: str) -> None:

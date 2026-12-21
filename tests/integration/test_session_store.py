@@ -260,6 +260,69 @@ async def test_all_sessions_of_a_subject_can_be_ended_at_once(
     assert await store.load(other.session_id) is not None
 
 
+# --- Ending what Keycloak signed out ----------------------------------------------------------
+
+
+async def create_from(
+    store: SessionStore, keycloak_session: str | None, subject: str = "user-1"
+) -> Session:
+    return await store.create(
+        subject=subject,
+        roles=frozenset({"responder"}),
+        teams=frozenset({"payments"}),
+        tokens=TOKENS,
+        keycloak_session=keycloak_session,
+    )
+
+
+async def test_only_sessions_from_that_keycloak_session_end(store: SessionStore) -> None:
+    phone = await create_from(store, "kc-phone")
+    laptop = await create_from(store, "kc-laptop")
+    someone_else = await create_from(store, "kc-phone", subject="user-2")
+
+    ended = await store.delete_by_keycloak_session("user-1", "kc-phone")
+
+    assert ended == 1
+    assert await store.load(phone.session_id) is None
+    assert await store.load(laptop.session_id) == laptop
+    assert await store.load(someone_else.session_id) == someone_else
+    # The laptop's session stays listed, so it can still be ended later.
+    assert await store.delete_all_for_subject("user-1") == 1
+
+
+async def test_a_session_whose_keycloak_session_is_unknown_ends_too(store: SessionStore) -> None:
+    # It may be the one that was signed out: better one sign-in too many than access left open.
+    unknown = await create_from(store, None)
+
+    assert await store.delete_by_keycloak_session("user-1", "kc-phone") == 1
+    assert await store.load(unknown.session_id) is None
+
+
+async def test_a_rotated_session_still_belongs_to_its_keycloak_session(
+    store: SessionStore,
+) -> None:
+    new = await rotate(store, await create_from(store, "kc-phone"))
+    assert new is not None
+
+    assert await store.delete_by_keycloak_session("user-1", "kc-laptop") == 0
+    assert await store.delete_by_keycloak_session("user-1", "kc-phone") == 1
+    assert await store.load(new.session_id) is None
+
+
+async def test_a_session_being_rotated_cannot_escape_keycloaks_logout(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    for _ in range(50):
+        session = await create_from(store, "kc-phone")
+
+        await asyncio.gather(
+            rotate(store, session), store.delete_by_keycloak_session("user-1", "kc-phone")
+        )
+
+        assert await store.load(session.session_id) is None
+        assert await redis_client.exists(subject_key("user-1")) == 0
+
+
 # --- Moving to a new session ID (after a token refresh) --------------------------------------
 
 NEW_TOKENS = Tokens(

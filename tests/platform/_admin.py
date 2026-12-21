@@ -53,6 +53,14 @@ class TemporaryUser:
         user = self._call("GET", self._url).json()
         self._call("PUT", self._url, user | {"enabled": False})
 
+    def sign_out(self) -> None:
+        """End all of the user's Keycloak sessions, like "Sign out" in the admin console."""
+        self._call("POST", f"{self._url}/logout")
+
+    def end_session(self, keycloak_session: str) -> None:
+        """End one Keycloak session, like "Sign out" next to a single session."""
+        self._call("DELETE", f"{self._base}/admin/realms/remitops/sessions/{keycloak_session}")
+
     def delete(self) -> None:
         self._call("DELETE", self._url)
 

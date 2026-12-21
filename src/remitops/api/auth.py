@@ -117,7 +117,11 @@ async def callback(request: Request, state: str = "", code: str = "", error: str
     if previous:
         await auth.sessions.delete(previous)
     session = await auth.sessions.create(
-        subject=user.subject, roles=user.roles, teams=user.teams, tokens=tokens
+        subject=user.subject,
+        roles=user.roles,
+        teams=user.teams,
+        tokens=tokens,
+        keycloak_session=user.keycloak_session,
     )
     log.info("signed in", subject=user.subject)
     response = RedirectResponse(attempt.return_path, status_code=303, headers=NO_STORE)

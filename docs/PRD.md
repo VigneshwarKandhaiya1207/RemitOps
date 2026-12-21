@@ -100,7 +100,7 @@ These rules hold regardless of policy content. Each one has unit tests and is en
 - **INV-2** Admin manages, never operates.
 - **INV-3** Low-risk actions auto-run only if both the policy and the environment's autonomy ceiling allow it.
 - **INV-4** Permissions are re-read from the identity provider on every token refresh.
-- **INV-5** Back-channel logout or user revocation ends all of that user's sessions immediately.
+- **INV-5** When Keycloak ends a session, the RemitOps session that came from it ends immediately. Revoking a user means disabling the account and ending its Keycloak sessions; a user who is only disabled loses access at the next token refresh, within 5 minutes.
 - **INV-6** An unauthorized tool's schema never reaches the model, and an unauthorized tool call never executes.
 
 ## 5. User stories
@@ -127,16 +127,16 @@ These rules hold regardless of policy content. Each one has unit tests and is en
 - As an admin, I can change a role's tools in `policy.yaml`, and the change takes effect on the next model call, with the new policy version recorded in every later decision.
 
 **Security**
-- As a security reviewer, when I revoke a user in the identity provider, their next request fails and their retrieval returns zero chunks.
+- As a security reviewer, when I disable a user in the identity provider and sign them out, their next request fails and their retrieval returns zero chunks.
 
 ## 6. Key flows
 
 The diagrams for these flows are in [docs/architecture](architecture/README.md).
 
-1. **Login and session (Flow A).** Authorization code with PKCE through the backend-for-frontend (BFF). Tokens stay in Redis on the server. The browser holds only an HttpOnly session cookie and a CSRF token. Silent refresh rotates the refresh token and the session ID and re-reads roles. Back-channel logout deletes every session for that user.
+1. **Login and session (Flow A).** Authorization code with PKCE through the backend-for-frontend (BFF). Tokens stay in Redis on the server. The browser holds only an HttpOnly session cookie and a CSRF token. Silent refresh rotates the refresh token and the session ID and re-reads roles. Back-channel logout deletes the session Keycloak names.
 2. **Alert to verified fix (Flow B).** Signed alert webhook, dedupe, incident created, investigation queued by severity. Triage, evidence gathering under the incident owner's scope, evidence gate, investigation loop over permitted read tools, findings validation, remediation proposal, action policy. Then one of: deny, auto-run, or pause for approval. Approval resumes the paused run from its checkpoint. The executor re-checks policy, runs the action against the simulator, verifies recovery, and closes the incident.
 3. **Chat about an incident.** Read-only ReAct agent streaming over SSE. It uses only the read tools the user holds, and the same evidence gate and citation rules as the workflow.
-4. **Revocation.** Admin disables a user in Keycloak. Back-channel logout kills the sessions. The next request returns 401. Retrieval for that principal returns nothing.
+4. **Revocation.** Admin disables a user in Keycloak and signs them out, which ends all their Keycloak sessions. Back-channel logout ends the matching RemitOps sessions. The next request returns 401. Retrieval for that principal returns nothing.
 
 ## 7. Functional requirements
 
@@ -152,7 +152,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTH-4 | The session cookie is HttpOnly, Secure and SameSite=Strict. State-changing requests require the session's CSRF token in a header (synchronizer token), and are refused when the browser reports another origin. | P0 |
 | AUTH-5 | Access token about 5 minutes. Session idle timeout 30 minutes, absolute timeout 8 hours. Refresh happens server-side when the access token has under 60 seconds left. | P0 |
 | AUTH-6 | Refresh tokens rotate. The session ID rotates on refresh. Roles are re-read from the new token. | P0 |
-| AUTH-7 | Back-channel logout endpoint validates the signed logout token and deletes all sessions for the subject. | P0 |
+| AUTH-7 | Back-channel logout endpoint validates the signed logout token and deletes the session it names, or all sessions of the subject if it names none. | P0 |
 | AUTH-8 | Service-to-service calls (simulator, workers) use Keycloak service accounts with client credentials. | P0 |
 | AUTH-9 | Login, logout, refresh failure and forced logout are written to the audit log. | P0 |
 

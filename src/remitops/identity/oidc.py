@@ -19,7 +19,12 @@ import jwt
 from remitops.core.settings import OidcSettings
 from remitops.identity.login import LoginState
 from remitops.identity.session import Tokens
-from remitops.identity.tokens import SignedInUser, TokenValidator, UnknownKeyError
+from remitops.identity.tokens import (
+    EndedAtKeycloak,
+    SignedInUser,
+    TokenValidator,
+    UnknownKeyError,
+)
 
 SCOPE = "openid"  # the realm's default client scopes add profile, email and roles
 SIGNING_ALGORITHM = "RS256"
@@ -168,6 +173,13 @@ class OidcClient:
             access_claims = self._validator.access_token(tokens.access_token, keys)
             return self._validator.signed_in_user(id_claims(keys), access_claims)
 
+        return await self._with_keys(check)
+
+    async def verify_logout(self, token: str) -> EndedAtKeycloak:
+        """Verify a logout token from Keycloak and return what it says is over."""
+        return await self._with_keys(lambda keys: self._validator.logout_token(token, keys))
+
+    async def _with_keys[T](self, check: Callable[[Mapping[str, jwt.PyJWK]], T]) -> T:
         try:
             return check(await self.keys())
         except UnknownKeyError:
