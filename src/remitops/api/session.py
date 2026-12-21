@@ -1,7 +1,9 @@
 """From the session cookie to a Principal, and from a refresh to the browser's new cookie.
 
     signed_in                 the dependency: loads the session, refreshes it if due, and answers
-                              401 (nobody signed in) or 503 (Keycloak down, token expired)
+                              401 (nobody signed in), 503 (Keycloak down, token expired) or 403
+                              (a change that may be forged). It is the only way to a Principal,
+                              so no route can act for a user without passing the CSRF check.
     SessionCookieMiddleware   adds the new cookie to the answer when the session has a new ID
 
 The cookie is added by a middleware because FastAPI drops cookies set in a dependency when the
@@ -10,6 +12,7 @@ route raises an error or returns a response of its own.
 
 from typing import Annotated
 
+import structlog
 from fastapi import Depends, HTTPException, Request
 from starlette.datastructures import MutableHeaders
 from starlette.responses import Response
@@ -17,10 +20,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from remitops.api.auth import Auth
 from remitops.identity.cookie import set_session_cookie
+from remitops.identity.csrf import CSRF_HEADER, FETCH_SITE_HEADER, CsrfError, check_csrf
 from remitops.identity.principal import Principal
 from remitops.identity.refresh import IdentityUnavailableError
 
 RETRY_AFTER_SECONDS = 5
+
+log = structlog.get_logger(__name__)
 
 
 async def signed_in(request: Request) -> Principal:
@@ -37,6 +43,17 @@ async def signed_in(request: Request) -> Principal:
         raise HTTPException(401, "Not signed in")
     if session.session_id != sent:
         request.state.new_session_id = session.session_id
+    try:
+        check_csrf(
+            request.method,
+            sent=request.headers.get(CSRF_HEADER),
+            expected=session.csrf_token,
+            fetch_site=request.headers.get(FETCH_SITE_HEADER),
+        )
+    except CsrfError as error:
+        log.warning("change refused", subject=session.subject, reason=error.reason)
+        raise HTTPException(403, "Request refused") from None
+    request.state.csrf_token = session.csrf_token
     return Principal(
         subject=session.subject,
         roles=session.roles,
@@ -46,6 +63,12 @@ async def signed_in(request: Request) -> Principal:
 
 
 SignedIn = Annotated[Principal, Depends(signed_in)]
+
+
+async def csrf_token(request: Request, _user: SignedIn) -> str:
+    """The session's CSRF token, for /api/v1/me only. Kept off the Principal: it is a secret."""
+    token: str = request.state.csrf_token
+    return token
 
 
 class SessionCookieMiddleware:

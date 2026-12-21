@@ -27,8 +27,8 @@ class Browser:
         self._http = httpx2.Client(verify=tls_context(), follow_redirects=False, timeout=10)
         self.received: list[httpx2.Response] = []  # everything any server sent this browser
 
-    def get(self, url: str) -> httpx2.Response:
-        return self._keep(self._http.get(url))
+    def get(self, url: str, **headers: str) -> httpx2.Response:
+        return self._keep(self._http.get(url, headers=headers))
 
     def post(self, url: str, form: Mapping[str, str]) -> httpx2.Response:
         return self._keep(self._http.post(url, data=dict(form)))

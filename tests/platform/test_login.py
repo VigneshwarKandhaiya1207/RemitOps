@@ -142,6 +142,18 @@ def test_the_api_knows_who_is_signed_in(app_url: str) -> None:
 
     assert response.status_code == 200
     user = response.json()
-    assert user.keys() == {"subject", "roles", "teams"}
+    assert user.keys() == {"subject", "roles", "teams", "csrf_token"}
     assert (user["roles"], user["teams"]) == (["responder"], ["storefront"])
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_no_other_origin_may_read_the_csrf_token(app_url: str) -> None:
+    # Neither the API nor the edge may add a CORS header: browsers would then hand the token over.
+    browser = Browser()
+    browser.get(sign_in(browser, app_url, "vera.viewer"))
+
+    response = browser.get(f"{app_url}/api/v1/me", origin="https://evil.example")
+
+    assert response.status_code == 200
+    assert response.json()["csrf_token"]
+    assert not [name for name in response.headers if name.startswith("access-control-")]

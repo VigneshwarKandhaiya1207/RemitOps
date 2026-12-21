@@ -30,7 +30,8 @@ An agent that investigates incidents for people with different permissions must 
 - **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
 - **Sign-in**: the OpenID Connect authorization code flow with PKCE, run by the API, so tokens never reach the browser. The browser holds one `HttpOnly`, `SameSite=Strict` session cookie; the tokens stay in Redis, encrypted with AES-256-GCM. Each login works once, only in the browser that started it, and token signatures, issuer, audience and nonce are verified before a session exists. Query strings, which carry the one-time code, are kept out of the API's access log, the traces and the edge's log.
 - **Silent refresh**: about a minute before the 5-minute access token expires, the API renews it, re-reads the user's roles and teams from Keycloak, and moves the session to a new ID. A role removed in Keycloak is gone within about 5 minutes; a disabled user is signed out. Simultaneous requests cause exactly one refresh, and a Keycloak outage does not sign anyone out.
-- **`GET /api/v1/me`**: the signed-in user's roles and teams. Everything under `/api/v1` requires a session.
+- **CSRF protection**: a request that changes something needs the session's secret token in a header, and is refused if the browser says it comes from another origin, including a neighbouring subdomain. The check is part of finding out who the user is, so no route can skip it.
+- **`GET /api/v1/me`**: the signed-in user's roles and teams, and the CSRF token. Everything under `/api/v1` requires a session.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres and Redis, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
@@ -144,7 +145,7 @@ REMITOPS_TLS_CA="$(git rev-parse --show-toplevel)/infra/tls/export/remitops-loca
   REMITOPS_APP_URL=https://remitops.localhost REMITOPS_KEYCLOAK_URL=https://auth.remitops.localhost \
   REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
   REMITOPS_PLATFORM_REDIS_URL=redis://127.0.0.1:6379/0 \
-  uv run pytest -m platform -v      # 41 passed
+  uv run pytest -m platform -v      # 42 passed
 ```
 
 A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge and sign-in tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests, without `KEYCLOAK_ADMIN_PASSWORD` the refresh tests, without `REMITOPS_PLATFORM_REDIS_URL` the two sign-in tests that look up the session (they only read). The `export` line takes only the Keycloak variables from `.env`, not the whole file.
