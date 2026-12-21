@@ -13,7 +13,7 @@ An agent that investigates incidents for people with different permissions must 
 | Layer | Enforces | Status |
 |---|---|---|
 | 0. Import contracts | Agent code cannot import the code that performs actions | **In place**, checked in CI (below) |
-| 1. Route dependency | Every API route requires an authenticated user with the right role | Planned (S1-10) |
+| 1. Route dependency | Every API route requires an authenticated user with the right role | Sign-in **in place**; roles planned (S1-10) |
 | 2. Tool visibility | The model is only shown the tools the user's role allows | Planned (S4-5) |
 | 3. Tool call re-check | Every tool call is checked again, with its arguments, before it runs | Planned (S4-6) |
 | 4. Row-level security | Postgres returns only rows the user may see, whatever query runs | Planned (S2-2, S2-3) |
@@ -29,6 +29,8 @@ An agent that investigates incidents for people with different permissions must 
 - **Edge**: Traefik as the only public entrance, serving `https://remitops.localhost` (the app) and `https://auth.remitops.localhost` (Keycloak) with TLS 1.2+ and strict SNI, security headers (HSTS, a strict Content-Security-Policy and others), no server-software headers, a 1 MB request body limit, and health probes kept off the public side. Certificates come from a local CA that is name-constrained to `*.localhost`, so its key could not be used for any real site.
 - **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
 - **Sign-in**: the OpenID Connect authorization code flow with PKCE, run by the API, so tokens never reach the browser. The browser holds one `HttpOnly`, `SameSite=Strict` session cookie; the tokens stay in Redis, encrypted with AES-256-GCM. Each login works once, only in the browser that started it, and token signatures, issuer, audience and nonce are verified before a session exists. Query strings, which carry the one-time code, are kept out of the API's access log, the traces and the edge's log.
+- **Silent refresh**: about a minute before the 5-minute access token expires, the API renews it, re-reads the user's roles and teams from Keycloak, and moves the session to a new ID. A role removed in Keycloak is gone within about 5 minutes; a disabled user is signed out. Simultaneous requests cause exactly one refresh, and a Keycloak outage does not sign anyone out.
+- **`GET /api/v1/me`**: the signed-in user's roles and teams. Everything under `/api/v1` requires a session.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres and Redis, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
@@ -96,7 +98,7 @@ Keycloak runs at <https://auth.remitops.localhost> with the `remitops` realm imp
 - Account console (sign in as a demo user): <https://auth.remitops.localhost/realms/remitops/account>
 - Admin console: <https://auth.remitops.localhost/admin>, user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`
 
-To sign in to RemitOps itself, open <https://remitops.localhost/auth/login>. Until the web UI is built, a successful sign-in lands on `/` with a 404 and a `__Host-remitops_session` cookie.
+To sign in to RemitOps itself, open <https://remitops.localhost/auth/login?next=/api/v1/me>; it returns to a page showing who is signed in. Without `next`, sign-in lands on `/`, which returns 404 until the web UI is built.
 
 The realm is imported on first start only; Keycloak keeps an existing realm. After changing the realm file, recreate Keycloak's database: `dc rm -sf keycloak keycloak-db && docker volume rm remitops_keycloak-db && dc up -d --wait`.
 
@@ -133,19 +135,21 @@ docker rm -f remitops-pg-it remitops-redis-it   # when you are done
 
 Without `REMITOPS_TEST_ADMIN_URL` the Postgres tests are skipped, and without `REMITOPS_TEST_REDIS_URL` the Redis tests; skipped, not failed. CI always runs both.
 
-**Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public), Keycloak (which flows each client may use, and what a demo user's tokens contain) and signing in end to end (the session created, no token sent to the browser, replayed and foreign callbacks refused). HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
+**Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public), Keycloak (which flows each client may use, and what a demo user's tokens contain), signing in end to end (the session created, no token sent to the browser, replayed and foreign callbacks refused) and refreshing (a removed role disappears, a disabled user is refused). The refresh tests create a temporary Keycloak user and delete it afterwards. HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 
 ```bash
 dco up -d --build --wait
-export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)   # client secrets, demo password
+export $(grep -E '^(REMITOPS_KEYCLOAK_[A-Z_]+|KEYCLOAK_ADMIN_PASSWORD)=' .env | xargs)
 REMITOPS_TLS_CA="$(git rev-parse --show-toplevel)/infra/tls/export/remitops-local-ca.crt" \
   REMITOPS_APP_URL=https://remitops.localhost REMITOPS_KEYCLOAK_URL=https://auth.remitops.localhost \
   REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
   REMITOPS_PLATFORM_REDIS_URL=redis://127.0.0.1:6379/0 \
-  uv run pytest -m platform -v      # 36 passed
+  uv run pytest -m platform -v      # 41 passed
 ```
 
-A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge and sign-in tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests, without `REMITOPS_PLATFORM_REDIS_URL` the two sign-in tests that look up the session (they only read). The `export` line takes only the Keycloak variables from `.env`, not the whole file.
+A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge and sign-in tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests, without `KEYCLOAK_ADMIN_PASSWORD` the refresh tests, without `REMITOPS_PLATFORM_REDIS_URL` the two sign-in tests that look up the session (they only read). The `export` line takes only the Keycloak variables from `.env`, not the whole file.
+
+If the HTTPS tests time out although the pages open in a browser, check that `python -c "import socket; print(socket.gethostbyname('auth.remitops.localhost'))"` prints `127.0.0.1`. If not, the hosts file entry from the quick start is missing; VPN and security software sometimes restore an older copy of that file.
 
 **Secret scan of the full history**, as CI runs it:
 

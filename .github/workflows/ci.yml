@@ -137,10 +137,11 @@ jobs:
       - name: Start the platform
         run: $COMPOSE up -d --build --wait --wait-timeout 600
 
-      # The Keycloak tests need the client secrets and demo password Compose gave Keycloak.
+      # The Keycloak tests need the client secrets and passwords Compose gave Keycloak; the admin
+      # password is for the temporary user whose role and account they change.
       - name: Smoke tests
         run: |
-          export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)
+          export $(grep -E '^(REMITOPS_KEYCLOAK_[A-Z_]+|KEYCLOAK_ADMIN_PASSWORD)=' .env | xargs)
           uv run pytest -m platform -v
         env:
           REMITOPS_PLATFORM_URL: http://127.0.0.1:8001

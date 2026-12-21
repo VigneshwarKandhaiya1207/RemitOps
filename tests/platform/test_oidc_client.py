@@ -2,10 +2,11 @@
 
 Unit tests cover what a real Keycloak will not do on demand (tests/unit/identity/test_oidc.py).
 Everything here is Keycloak's own behaviour. Skipped unless REMITOPS_KEYCLOAK_URL,
-REMITOPS_TLS_CA and the REMITOPS_KEYCLOAK_* secrets are set (see test_keycloak.py).
+REMITOPS_TLS_CA and the REMITOPS_KEYCLOAK_* secrets are set (see test_keycloak.py). The refresh
+tests change a user's account, so they also need KEYCLOAK_ADMIN_PASSWORD and use a temporary user.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -14,8 +15,10 @@ from pydantic import SecretStr
 
 from remitops.core.settings import OidcSettings
 from remitops.identity.login import LoginState, new_secret
-from remitops.identity.oidc import OidcClient, OidcError
-from remitops.identity.tokens import TokenError
+from remitops.identity.oidc import OidcClient, OidcError, RefreshRefusedError
+from remitops.identity.session import Tokens
+from remitops.identity.tokens import SignedInUser, TokenError
+from tests.platform._admin import TemporaryUser, temporary_user
 from tests.platform._browser import Browser, env
 from tests.platform._tls import tls_context
 
@@ -119,3 +122,63 @@ async def test_a_wrong_client_secret_is_refused(http: httpx2.AsyncClient) -> Non
     with pytest.raises(OidcError) as raised:
         await impostor.exchange_code(code, login.verifier)
     assert "401" in raised.value.reason
+
+
+# --- Refreshing ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def responder() -> Iterator[TemporaryUser]:
+    with temporary_user("responder") as user:
+        yield user
+
+
+async def signed_in(oidc: OidcClient, username: str) -> tuple[SignedInUser, Tokens]:
+    login = new_login()
+    code = await sign_in(oidc, login, username)
+    tokens = await oidc.exchange_code(code, login.verifier)
+    return await oidc.verify(tokens, nonce=login.nonce), tokens
+
+
+async def test_a_refresh_gives_new_tokens_for_the_same_user(
+    oidc: OidcClient, responder: TemporaryUser
+) -> None:
+    user, tokens = await signed_in(oidc, responder.username)
+
+    refreshed = await oidc.refresh(tokens.refresh_token)
+
+    assert refreshed.access_token != tokens.access_token
+    assert refreshed.refresh_token != tokens.refresh_token
+    assert await oidc.verify_refreshed(refreshed, subject=user.subject) == user
+
+
+async def test_a_role_removed_in_keycloak_is_gone_after_the_next_refresh(
+    oidc: OidcClient, responder: TemporaryUser
+) -> None:
+    user, tokens = await signed_in(oidc, responder.username)
+    assert user.roles == frozenset({"responder"})
+
+    responder.revoke("responder")
+
+    refreshed = await oidc.refresh(tokens.refresh_token)
+    now = await oidc.verify_refreshed(refreshed, subject=user.subject)
+    assert now.roles == frozenset()
+    assert now.teams == frozenset({"storefront"})  # only the role was removed
+
+
+async def test_a_disabled_user_cannot_refresh(oidc: OidcClient, responder: TemporaryUser) -> None:
+    _, tokens = await signed_in(oidc, responder.username)
+
+    responder.disable()
+
+    with pytest.raises(RefreshRefusedError):
+        await oidc.refresh(tokens.refresh_token)
+
+
+async def test_a_refresh_token_works_only_once(oidc: OidcClient, responder: TemporaryUser) -> None:
+    # Why RemitOps refreshes under a lock.
+    _, tokens = await signed_in(oidc, responder.username)
+    await oidc.refresh(tokens.refresh_token)
+
+    with pytest.raises(RefreshRefusedError):
+        await oidc.refresh(tokens.refresh_token)

@@ -28,6 +28,7 @@ from remitops.identity.cookie import (
 from remitops.identity.crypto import TokenCipher
 from remitops.identity.login import LoginStateStore
 from remitops.identity.oidc import OidcClient, OidcError
+from remitops.identity.refresh import SessionRefresher
 from remitops.identity.session import SessionStore
 from remitops.identity.tokens import TokenError
 
@@ -48,26 +49,30 @@ log = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class Auth:
-    """What signing in needs. The app keeps one on app.state.auth."""
+    """What signing in and staying signed in need. The app keeps one on app.state.auth."""
 
     oidc: OidcClient
     logins: LoginStateStore
     sessions: SessionStore
+    refresher: SessionRefresher
     cookie_name: str
 
     @classmethod
     def open(cls, settings: Settings, redis: Redis, http: httpx2.AsyncClient) -> Self:
         """Build it from the settings. Connects to nothing; the caller closes both clients."""
         session = settings.require_session()
+        oidc = OidcClient(settings.require_oidc(), http)
+        sessions = SessionStore(
+            redis,
+            TokenCipher(session.key_bytes()),
+            idle_timeout_seconds=session.idle_timeout_seconds,
+            absolute_timeout_seconds=session.absolute_timeout_seconds,
+        )
         return cls(
-            oidc=OidcClient(settings.require_oidc(), http),
+            oidc=oidc,
             logins=LoginStateStore(redis),
-            sessions=SessionStore(
-                redis,
-                TokenCipher(session.key_bytes()),
-                idle_timeout_seconds=session.idle_timeout_seconds,
-                absolute_timeout_seconds=session.absolute_timeout_seconds,
-            ),
+            sessions=sessions,
+            refresher=SessionRefresher(oidc, sessions),
             cookie_name=session.cookie_name,
         )
 
