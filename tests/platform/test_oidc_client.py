@@ -1,0 +1,121 @@
+"""The BFF's OIDC client against the running Keycloak: real keys, a real sign-in, real refusals.
+
+Unit tests cover what a real Keycloak will not do on demand (tests/unit/identity/test_oidc.py).
+Everything here is Keycloak's own behaviour. Skipped unless REMITOPS_KEYCLOAK_URL,
+REMITOPS_TLS_CA and the REMITOPS_KEYCLOAK_* secrets are set (see test_keycloak.py).
+"""
+
+from collections.abc import AsyncIterator
+from urllib.parse import parse_qs, urlsplit
+
+import httpx2
+import pytest
+from pydantic import SecretStr
+
+from remitops.core.settings import OidcSettings
+from remitops.identity.login import LoginState, new_secret
+from remitops.identity.oidc import OidcClient, OidcError
+from remitops.identity.tokens import TokenError
+from tests.platform._browser import Browser, env
+from tests.platform._tls import tls_context
+
+pytestmark = pytest.mark.platform
+
+REDIRECT_URI = "https://remitops.localhost/auth/callback"
+
+
+def oidc_settings(client_secret: str | None = None) -> OidcSettings:
+    return OidcSettings(
+        issuer=f"{env('REMITOPS_KEYCLOAK_URL').rstrip('/')}/realms/remitops",
+        client_secret=SecretStr(client_secret or env("REMITOPS_KEYCLOAK_BFF_SECRET")),
+        redirect_uri=REDIRECT_URI,
+    )
+
+
+@pytest.fixture
+async def http() -> AsyncIterator[httpx2.AsyncClient]:
+    async with httpx2.AsyncClient(verify=tls_context()) as client:
+        yield client
+
+
+@pytest.fixture
+def oidc(http: httpx2.AsyncClient) -> OidcClient:
+    return OidcClient(oidc_settings(), http)
+
+
+def new_login() -> LoginState:
+    return LoginState(
+        state=new_secret(), nonce=new_secret(), verifier=new_secret(), return_path="/"
+    )
+
+
+async def sign_in(oidc: OidcClient, login: LoginState, username: str) -> str:
+    """The browser's half of the flow. Returns the authorization code Keycloak hands back."""
+    callback = Browser().sign_in(await oidc.authorization_url(login), username)
+    assert callback.startswith(f"{REDIRECT_URI}?")
+    params = parse_qs(urlsplit(callback).query)
+    assert params["state"] == [login.state]
+    return params["code"][0]
+
+
+async def test_discovery_is_trusted(oidc: OidcClient) -> None:
+    metadata = await oidc.metadata()
+
+    assert metadata.authorization_endpoint.startswith("https://")
+
+
+async def test_only_keycloaks_signing_keys_are_loaded(oidc: OidcClient) -> None:
+    # Keycloak publishes an encryption key (RSA-OAEP) next to its RS256 signing key.
+    keys = await oidc.keys()
+
+    assert keys
+    assert {key.algorithm_name for key in keys.values()} == {"RS256"}
+
+
+async def test_a_real_sign_in_is_verified(oidc: OidcClient) -> None:
+    login = new_login()
+    code = await sign_in(oidc, login, "sam.responder")
+
+    user = await oidc.verify(await oidc.exchange_code(code, login.verifier), nonce=login.nonce)
+
+    assert user.username == "sam.responder"
+    assert user.roles == frozenset({"responder"})
+    assert user.teams == frozenset({"storefront"})
+
+
+async def test_tokens_from_another_login_are_refused(oidc: OidcClient) -> None:
+    login = new_login()
+    code = await sign_in(oidc, login, "vera.viewer")
+    tokens = await oidc.exchange_code(code, login.verifier)
+
+    with pytest.raises(TokenError):
+        await oidc.verify(tokens, nonce=new_secret())
+
+
+async def test_a_code_works_only_once(oidc: OidcClient) -> None:
+    login = new_login()
+    code = await sign_in(oidc, login, "vera.viewer")
+    await oidc.exchange_code(code, login.verifier)
+
+    with pytest.raises(OidcError) as raised:
+        await oidc.exchange_code(code, login.verifier)
+    assert "invalid_grant" in raised.value.reason
+
+
+async def test_a_code_is_useless_without_its_verifier(oidc: OidcClient) -> None:
+    # What PKCE is for: someone who intercepts the code still cannot redeem it.
+    code = await sign_in(oidc, new_login(), "vera.viewer")
+
+    with pytest.raises(OidcError) as raised:
+        await oidc.exchange_code(code, new_secret())
+    assert "invalid_grant" in raised.value.reason
+
+
+async def test_a_wrong_client_secret_is_refused(http: httpx2.AsyncClient) -> None:
+    impostor = OidcClient(oidc_settings(client_secret="not-the-secret"), http)
+    login = new_login()
+    code = await sign_in(impostor, login, "vera.viewer")
+
+    with pytest.raises(OidcError) as raised:
+        await impostor.exchange_code(code, login.verifier)
+    assert "401" in raised.value.reason
