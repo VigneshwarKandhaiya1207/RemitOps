@@ -1,0 +1,51 @@
+"""Starting the API for real: it refuses to run without what signing in needs."""
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from remitops.api import health
+from remitops.api.app import create_app
+from remitops.core.settings import OidcSettings, SessionSettings, Settings
+
+SESSION = SessionSettings(
+    encryption_key=SecretStr("Vh3_x0fL2mQ9sT7wYb1cN5dR8gJ4kE6aZpU0iO3lH2s")  # gitleaks:allow
+)
+# Nothing listens on port 1: every connection to this Keycloak is refused.
+OIDC = OidcSettings(
+    issuer="https://127.0.0.1:1/realms/remitops",
+    client_secret=SecretStr("unit-test-only"),
+    redirect_uri="https://remitops.localhost/auth/callback",
+)
+
+
+@pytest.mark.parametrize(
+    ("missing", "variable"),
+    [
+        ("session", "REMITOPS_SESSION__ENCRYPTION_KEY"),
+        ("oidc", "REMITOPS_OIDC__ISSUER"),
+    ],
+)
+def test_the_api_refuses_to_start_without_sign_in_settings(
+    settings: Settings, missing: str, variable: str
+) -> None:
+    configured = {"session": SESSION, "oidc": OIDC}
+    del configured[missing]
+
+    with pytest.raises(RuntimeError, match=f"{variable} is not set"):
+        create_app(settings.model_copy(update=configured))
+
+
+def test_a_configured_api_starts_and_serves_logins_even_while_keycloak_is_down(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real clients, opened from the settings. Keycloak being down must not stop the API: people
+    # who are already signed in can keep working.
+    monkeypatch.setattr(health, "WARM_UP_TIMEOUT_SECONDS", 0.05)
+    app = create_app(settings.model_copy(update={"session": SESSION, "oidc": OIDC}))
+
+    with TestClient(app) as client:
+        response = client.get("/auth/login")
+
+    assert response.status_code == 503
+    assert "Try again" in response.text

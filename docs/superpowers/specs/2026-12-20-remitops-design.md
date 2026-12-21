@@ -85,8 +85,8 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 
 | Route | Purpose |
 |---|---|
-| `GET /auth/login` | Creates `state`, `nonce` and a PKCE verifier, stores them, redirects to Keycloak. |
-| `GET /auth/callback` | Validates `state` (single use), exchanges the code, validates the ID token, creates the session, sets the cookie. |
+| `GET /auth/login` | Creates `state`, `nonce` and a PKCE verifier, stores them, sets the login cookie, redirects to Keycloak. 503 if Keycloak is unavailable. |
+| `GET /auth/callback` | Compares `state` with the login cookie, consumes it (single use), exchanges the code, validates the ID and access tokens, ends any previous session in this browser, creates the session, sets its cookie and clears the login cookie. Every refusal is the same 400 page; the reason is only logged. |
 | `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. |
 | `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes every session of the subject. |
 | `GET /auth/verify` | Used by Traefik ForwardAuth to protect Flower and Grafana by role. |
@@ -113,6 +113,10 @@ Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM t
 5. Slide the idle TTL.
 
 The cookie is `__Host-remitops_session`: HttpOnly, Secure, SameSite=Strict, Path=/. The `__Host-` prefix stops subdomains from setting it.
+
+A second cookie, `__Host-remitops_login`, exists only during a login (5 minutes at most) and holds the `state`. A single-use `state` alone does not prove that the browser at the callback is the one that started the login: an attacker could start a login, stop before the callback and send the victim that link, signing the victim in as the attacker (login CSRF). The callback therefore requires the cookie to match before it consumes the `state`. This cookie is SameSite=Lax, because an identity provider on another site may send the browser back, and Strict cookies are not sent then. A browser has one login in progress at a time; the latest wins.
+
+The callback's query string carries the authorization code, so query strings are removed from the API's access log and from traces, and Traefik's access log drops the request path.
 
 ### 4.4 Keycloak
 

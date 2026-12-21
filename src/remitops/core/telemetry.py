@@ -8,13 +8,37 @@ Spans never carry prompt or evidence content here. Model-call spans, which could
 the model gateway, and it honours telemetry.capture_content (off by default).
 """
 
+from collections.abc import Mapping
+from typing import Any
+
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.trace import Span
 
 from remitops import __version__
 from remitops.core.settings import TelemetrySettings
+
+# Span attributes that hold a URL with its query string (old and new semantic conventions).
+_URL_ATTRIBUTES = ("http.url", "http.target", "url.full")
+
+
+def drop_query_string(span: Span, _scope: Mapping[str, Any]) -> None:
+    """Server request hook: keep the path, drop the query string.
+
+    Query strings carry authorization codes during a login, and whatever users search for. The
+    instrumentation runs this after it has written the URL, before the request is handled.
+    """
+    if not isinstance(span, ReadableSpan):
+        return  # a span that is not recorded has no attributes
+    attributes = span.attributes or {}
+    for name in _URL_ATTRIBUTES:
+        value = attributes.get(name)
+        if isinstance(value, str) and "?" in value:
+            span.set_attribute(name, value.partition("?")[0])
+    if attributes.get("url.query"):
+        span.set_attribute("url.query", "")
 
 
 def otlp_insecure(endpoint: str) -> bool:

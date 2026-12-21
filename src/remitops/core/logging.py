@@ -34,6 +34,18 @@ _URL_CREDENTIALS = re.compile(r"(?P<head>\b[a-z][a-z0-9+.-]*://[^:/@\s]*:)[^@\s/
 _SELF_CONFIGURED_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
+def _drop_query_string(record: logging.LogRecord) -> bool:
+    """Filter for uvicorn's access log: log the path only. Never rejects a line.
+
+    Query strings carry authorization codes during a login, and whatever users search for.
+    uvicorn's arguments are (client, method, path with query string, HTTP version, status).
+    """
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, target, version, status = record.args
+        record.args = (client, method, str(target).partition("?")[0], version, status)
+    return True
+
+
 def _is_sensitive(key: object) -> bool:
     return isinstance(key, str) and bool(_SENSITIVE_KEY.search(key.lower().replace("-", "_")))
 
@@ -112,3 +124,5 @@ def configure_logging(level: str = "INFO") -> None:
         library_logger = logging.getLogger(name)
         library_logger.handlers.clear()
         library_logger.propagate = True
+    # Adding the same filter again does nothing, so this function can be called repeatedly.
+    logging.getLogger("uvicorn.access").addFilter(_drop_query_string)

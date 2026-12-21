@@ -167,6 +167,12 @@ services:
       <<: *remitops-env
       # Only the API signs users in, so only the API holds the key to their tokens.
       REMITOPS_SESSION__ENCRYPTION_KEY: ${REMITOPS_SESSION__ENCRYPTION_KEY:?set in .env}
+      # The browser signs in at the issuer; the API itself calls Keycloak inside this network.
+      # Keycloak may be down: the API still starts, and only new logins fail.
+      REMITOPS_OIDC__ISSUER: https://auth.remitops.localhost/realms/remitops
+      REMITOPS_OIDC__INTERNAL_URL: http://keycloak:8080/realms/remitops
+      REMITOPS_OIDC__CLIENT_SECRET: ${REMITOPS_KEYCLOAK_BFF_SECRET:?set in .env}
+      REMITOPS_OIDC__REDIRECT_URI: https://remitops.localhost/auth/callback
     # The operator port, for health probes and debugging; users come through Traefik.
     ports: ["127.0.0.1:8001:8000"]
     depends_on:
