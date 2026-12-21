@@ -149,6 +149,29 @@ async def test_me_says_who_is_signed_in_and_nothing_else(site: Site) -> None:
     assert new_session_id(response) is None  # nothing changed, so no new cookie
 
 
+# --- Who may do what -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("role", "status"), [("admin", 200), ("responder", 403)])
+async def test_the_role_in_the_session_decides(site: Site, role: str, status: int) -> None:
+    session = await session_expiring_in(site.sessions, 300, role)
+
+    response = await site.get("/api/v1/admin/policy", session.session_id)
+
+    assert response.status_code == status
+
+
+async def test_a_role_that_a_refresh_took_away_no_longer_counts(site: Site) -> None:
+    # Keycloak now says viewer. The very request that finds this out is already refused.
+    session = await session_expiring_in(site.sessions, 30, "admin")
+
+    response = await site.get("/api/v1/admin/policy", session.session_id)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Not allowed for your role"}
+    assert new_session_id(response)  # refused, but still signed in
+
+
 # --- The new cookie after a refresh ----------------------------------------------------------
 
 

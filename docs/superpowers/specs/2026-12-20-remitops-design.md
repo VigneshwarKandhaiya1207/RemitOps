@@ -530,7 +530,7 @@ Flower runs behind Traefik ForwardAuth to `/auth/verify?role=admin`.
 
 ## 11. API surface
 
-All routes are under `/api/v1`, need a session, and return errors as `application/problem+json`.
+All routes are under `/api/v1`, need a session, and return errors as `application/problem+json`. Each one names its capability with `requires(...)`, or says `any_signed_in_user`; if a route under `/api` says neither, the API does not start. A 403 does not say which capability is missing.
 
 | Method and route | Capability |
 |---|---|

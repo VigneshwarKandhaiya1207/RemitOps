@@ -98,11 +98,13 @@ async def refresher(
         yield SessionRefresher(OidcClient(oidc_settings(), http), sessions)
 
 
-async def session_expiring_in(sessions: SessionStore, seconds: int) -> Session:
-    """A responder's session whose access token expires that many seconds from now."""
+async def session_expiring_in(
+    sessions: SessionStore, seconds: int, role: str = "responder"
+) -> Session:
+    """A session, a responder's by default, whose access token expires in that many seconds."""
     return await sessions.create(
         subject="user-1",
-        roles=frozenset({"responder"}),
+        roles=frozenset({role}),
         teams=frozenset({"storefront"}),
         tokens=Tokens(
             access_token="access-token-1",
