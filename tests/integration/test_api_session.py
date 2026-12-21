@@ -8,8 +8,10 @@ exactly which cookie and headers are sent.
 
 import asyncio
 import secrets
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx2
@@ -29,8 +31,10 @@ from remitops.identity.crypto import TokenCipher
 from remitops.identity.login import LoginStateStore
 from remitops.identity.oidc import OidcClient
 from remitops.identity.refresh import SessionRefresher
-from remitops.identity.session import SessionStore
+from remitops.identity.session import Session, SessionStore, Tokens
+from remitops.identity.tokens import LOGOUT_EVENT
 from tests.integration.test_refresh import RefreshingKeycloak, session_expiring_in
+from tests.unit.identity.test_oidc import CLIENT, NEW_KEY, OLD_KEY, signed
 from tests.unit.identity.test_oidc import settings as oidc_settings
 
 pytestmark = pytest.mark.integration
@@ -65,6 +69,12 @@ class Site:
             transport=transport, base_url="https://remitops.localhost"
         ) as browser:
             return await browser.request(method, path, headers=sent)
+
+    async def post_from_keycloak(self, form: dict[str, str]) -> httpx2.Response:
+        """As Keycloak calls us: on the internal address, with no cookie."""
+        transport = httpx2.ASGITransport(app=self.app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://api:8000") as keycloak:
+            return await keycloak.post("/auth/backchannel-logout", data=form)
 
     async def csrf_token(self, session_id: str) -> str:
         """The token as our own page gets it."""
@@ -427,3 +437,94 @@ async def test_a_keycloak_session_that_could_not_be_ended_is_logged(site: Site) 
     assert any("503" in str(line.get("reason")) for line in logs)
     for secret in ("refresh-token-1", session.session_id, session.csrf_token):
         assert secret not in str(logs)
+
+
+# --- Signed out by Keycloak ------------------------------------------------------------------
+
+
+async def signed_in_from(site: Site, keycloak_session: str) -> Session:
+    return await site.sessions.create(
+        subject="user-1",
+        roles=frozenset({"responder"}),
+        teams=frozenset({"storefront"}),
+        tokens=Tokens("access-token", "refresh-token", "id-token", int(time.time()) + 300),
+        keycloak_session=keycloak_session,
+    )
+
+
+def logout_token(**changes: Any) -> str:
+    claims = {"aud": CLIENT, "typ": "Logout", "sid": "kc-phone", "events": {LOGOUT_EVENT: {}}}
+    return signed(OLD_KEY, "old", **(claims | changes))
+
+
+async def test_keycloak_ends_the_session_it_names_at_once(site: Site) -> None:
+    phone = await signed_in_from(site, "kc-phone")
+    laptop = await signed_in_from(site, "kc-laptop")
+
+    response = await site.post_from_keycloak({"logout_token": logout_token()})
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert (await site.get("/api/v1/me", phone.session_id)).status_code == 401
+    assert (await site.get("/api/v1/me", laptop.session_id)).status_code == 200
+
+
+async def test_without_a_session_name_every_session_of_the_user_ends(site: Site) -> None:
+    sessions = [await signed_in_from(site, name) for name in ("kc-phone", "kc-laptop")]
+    token = signed(OLD_KEY, "old", aud=CLIENT, typ="Logout", events={LOGOUT_EVENT: {}})
+
+    assert (await site.post_from_keycloak({"logout_token": token})).status_code == 200
+
+    for session in sessions:
+        assert await site.sessions.load(session.session_id) is None
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {},
+        {"logout_token": "not-a-token"},
+        {"logout_token": logout_token(typ="ID")},
+        {
+            "logout_token": signed(
+                NEW_KEY, "old", aud=CLIENT, typ="Logout", events={LOGOUT_EVENT: {}}
+            )
+        },
+    ],
+    ids=["no-token", "garbage", "id-token", "signed-by-someone-else"],
+)
+async def test_nobody_else_can_end_a_session(site: Site, form: dict[str, str]) -> None:
+    session = await signed_in_from(site, "kc-phone")
+
+    response = await site.post_from_keycloak(form)
+
+    assert response.status_code == 400
+    assert response.headers["cache-control"] == "no-store"
+    assert await site.sessions.load(session.session_id) is not None
+
+
+async def test_a_session_that_is_already_over_is_fine(site: Site) -> None:
+    # Always the case when the user signs out here: Keycloak then tells us what we told it.
+    response = await site.post_from_keycloak({"logout_token": logout_token()})
+
+    assert response.status_code == 200
+
+
+async def test_a_token_that_cannot_be_checked_ends_nothing(site: Site) -> None:
+    session = await signed_in_from(site, "kc-phone")
+    site.keycloak.key_outage = True
+
+    response = await site.post_from_keycloak({"logout_token": logout_token()})
+
+    assert response.status_code == 503
+    assert await site.sessions.load(session.session_id) is not None
+
+
+async def test_a_refused_logout_token_is_logged_without_the_token(site: Site) -> None:
+    token = logout_token(typ="ID")
+
+    with capture_logs() as logs:
+        await site.post_from_keycloak({"logout_token": token})
+
+    assert any("Logout" in str(line.get("reason")) for line in logs)
+    assert token not in str(logs)

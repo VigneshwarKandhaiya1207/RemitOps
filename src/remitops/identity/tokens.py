@@ -1,4 +1,4 @@
-"""Validation of the tokens Keycloak issues at a login or a refresh, and the user they describe.
+"""Validation of the tokens Keycloak issues at a login, a refresh or a logout, and what they say.
 
 Every check is its own line, so each can be read, tested and reasoned about on its own:
 
@@ -8,10 +8,11 @@ Every check is its own line, so each can be read, tested and reasoned about on i
     issuer      exactly the configured issuer
     audience    the ID token's aud includes this client (the access token's is Keycloak's own)
     time        exp, iat required; not expired, not issued in the future
-    type        Keycloak's typ claim: an access token cannot pass as an ID token, or back
-    azp         names this client
+    type        Keycloak's typ claim: one kind of token cannot pass as another
+    azp         names this client (logout tokens have none)
     nonce       at a login: the ID token belongs to the login this browser started
     subject     at a refresh, which has no nonce: still the user the session belongs to
+    event       at a logout: the token says "sign this user out", and carries no nonce
 
 Errors never say which check failed; the reason is kept on the exception for the logs.
 """
@@ -28,6 +29,7 @@ ALGORITHM = "RS256"
 # The realm roles RemitOps understands; any other role in a token (Keycloak's own
 # default-roles-remitops, offline_access, ...) grants nothing.
 ROLES = frozenset({"viewer", "responder", "service_owner", "change_approver", "auditor", "admin"})
+LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 LEEWAY_SECONDS = 30  # tolerated clock difference between Keycloak and this process
 
 
@@ -49,6 +51,15 @@ class SignedInUser:
     username: str
     roles: frozenset[str]
     teams: frozenset[str]
+    keycloak_session: str | None  # the ID a logout token will name; None if unknown
+
+
+@dataclass(frozen=True)
+class EndedAtKeycloak:
+    """What a logout token says is over: one Keycloak session, or all of the user's if None."""
+
+    subject: str
+    keycloak_session: str | None
 
 
 class TokenValidator:
@@ -95,6 +106,19 @@ class TokenValidator:
             raise TokenError("access token was issued to another client")
         return claims
 
+    def logout_token(self, token: str, keys: Mapping[str, jwt.PyJWK]) -> EndedAtKeycloak:
+        """What Keycloak signed out (OpenID Connect Back-Channel Logout 1.0, 2.6)."""
+        claims = self._decode(token, keys, audience=self._client_id, typ="Logout")
+        events = claims.get("events")
+        if not isinstance(events, dict) or LOGOUT_EVENT not in events:
+            raise TokenError("token carries no logout event")
+        if "nonce" in claims:
+            raise TokenError("logout token carries a nonce")
+        session = claims.get("sid")
+        if session is not None and (not isinstance(session, str) or not session):
+            raise TokenError("malformed session ID in the logout token")
+        return EndedAtKeycloak(subject=claims["sub"], keycloak_session=session)
+
     def signed_in_user(
         self, id_claims: Mapping[str, Any], access_claims: Mapping[str, Any]
     ) -> SignedInUser:
@@ -104,11 +128,13 @@ class TokenValidator:
         username = id_claims.get("preferred_username")
         realm_access = access_claims.get("realm_access")
         roles = realm_access.get("roles") if isinstance(realm_access, dict) else None
+        session = id_claims.get("sid")
         return SignedInUser(
             subject=id_claims["sub"],
             username=username if isinstance(username, str) else id_claims["sub"],
             roles=_strings(roles) & ROLES,
             teams=_strings(access_claims.get("teams")),
+            keycloak_session=session if isinstance(session, str) and session else None,
         )
 
     def _decode(

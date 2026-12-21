@@ -141,7 +141,9 @@ services:
           head -n 1 <&3 | grep -q ' 200 '
       interval: 5s
       timeout: 5s
-      start_period: 60s
+      # Generous: with a new database, the first start also creates the schema and imports the
+      # realm. A normal start is not slowed down; waiting ends as soon as Keycloak is ready.
+      start_period: 300s
       retries: 30
 
   # Runs once: the bootstrap as administrator (roles, schema), then migrations as the migrator.

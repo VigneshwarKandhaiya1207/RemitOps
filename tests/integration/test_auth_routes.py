@@ -62,7 +62,7 @@ class Site:
                     teams=["storefront"],
                 ),
                 "refresh_token": "refresh-token-value",
-                "id_token": signed(OLD_KEY, "old", aud=CLIENT, typ="ID", nonce=nonce),
+                "id_token": signed(OLD_KEY, "old", aud=CLIENT, typ="ID", nonce=nonce, sid="kc-1"),
                 "token_type": "Bearer",
                 "expires_in": 300,
             },
@@ -155,6 +155,7 @@ async def test_a_completed_login_creates_a_session(site: Site) -> None:
     assert session.subject == "user-1"
     assert session.roles == frozenset({"responder"})
     assert session.teams == frozenset({"storefront"})
+    assert session.keycloak_session == "kc-1"  # Keycloak's logout token will name it
     assert LOGIN_COOKIE not in site.browser.cookies  # its job is done
 
 

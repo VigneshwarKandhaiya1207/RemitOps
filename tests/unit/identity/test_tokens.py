@@ -23,6 +23,7 @@ ISSUER = "https://auth.remitops.localhost/realms/remitops"
 CLIENT = "remitops-bff"
 NONCE = "n" * 43
 KID = "key-1"
+LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 
 PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -63,6 +64,23 @@ def access_claims(**changes: Any) -> dict[str, Any]:
         "exp": now + 300,
         "realm_access": {"roles": ["responder", "default-roles-remitops", "offline_access"]},
         "teams": ["storefront"],
+    }
+    claims.update(changes)
+    return {key: value for key, value in claims.items() if value is not None}
+
+
+def logout_claims(**changes: Any) -> dict[str, Any]:
+    now = int(time.time())
+    claims = {
+        "iss": ISSUER,
+        "aud": CLIENT,
+        "sub": "user-1",
+        "sid": "keycloak-session-1",
+        "typ": "Logout",
+        "iat": now,
+        "exp": now + 120,
+        "jti": "logout-1",
+        "events": {LOGOUT_EVENT: {}},
     }
     claims.update(changes)
     return {key: value for key, value in claims.items() if value is not None}
@@ -267,6 +285,79 @@ def test_an_access_token_signed_by_another_key_is_refused(validator: TokenValida
         validator.access_token(sign(access_claims(), key=OTHER), KEYS)
 
 
+# --- Logout token ----------------------------------------------------------------------------
+
+
+def test_a_valid_logout_token_names_the_user_and_the_session(validator: TokenValidator) -> None:
+    ended = validator.logout_token(sign(logout_claims(), typ="logout+jwt"), KEYS)
+
+    assert ended.subject == "user-1"
+    assert ended.keycloak_session == "keycloak-session-1"
+
+
+def test_a_logout_token_may_name_only_the_user(validator: TokenValidator) -> None:
+    # Then every session of the user is over (Back-Channel Logout 1.0, 2.4).
+    ended = validator.logout_token(sign(logout_claims(sid=None)), KEYS)
+
+    assert ended.subject == "user-1"
+    assert ended.keycloak_session is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"iss": "https://evil.example/realms/remitops"},
+        {"aud": "another-client"},
+        {"aud": None},
+        {"exp": int(time.time()) - 120},
+        {"exp": None},
+        {"iat": int(time.time()) + 3600},
+        {"sub": None},
+        {"sid": ""},
+        {"sid": 7},
+        {"typ": "ID"},
+        {"typ": "Bearer"},
+        {"nonce": NONCE},
+        {"events": None},
+        {"events": {"http://schemas.openid.net/event/another": {}}},
+        {"events": LOGOUT_EVENT},
+    ],
+    ids=[
+        "wrong-issuer",
+        "wrong-audience",
+        "no-audience",
+        "expired",
+        "no-expiry",
+        "issued-in-the-future",
+        "no-subject",
+        "empty-session",
+        "session-not-text",
+        "id-token",
+        "access-token",
+        "has-a-nonce",
+        "no-event",
+        "another-event",
+        "malformed-events",
+    ],
+)
+def test_logout_token_claims_are_checked(
+    validator: TokenValidator, changes: dict[str, Any]
+) -> None:
+    with pytest.raises(TokenError):
+        validator.logout_token(sign(logout_claims(**changes)), KEYS)
+
+
+def test_a_logout_token_signed_by_another_key_is_refused(validator: TokenValidator) -> None:
+    # The route has no cookie and no CSRF token: this signature is all that protects it.
+    with pytest.raises(TokenError):
+        validator.logout_token(sign(logout_claims(), key=OTHER), KEYS)
+
+
+def test_a_logout_token_cannot_be_used_to_sign_in(validator: TokenValidator) -> None:
+    with pytest.raises(TokenError):
+        validator.id_token(sign(logout_claims(nonce=NONCE)), KEYS, nonce=NONCE)
+
+
 # --- The signed-in user ----------------------------------------------------------------------
 
 
@@ -296,6 +387,20 @@ def test_malformed_role_and_team_claims_grant_nothing(validator: TokenValidator)
 
     assert user.roles == frozenset()
     assert user.teams == frozenset()
+
+
+def test_the_keycloak_session_is_kept(validator: TokenValidator) -> None:
+    # Keycloak's logout token names this session, so it must be known from the sign-in on.
+    user = validator.signed_in_user(id_claims(sid="keycloak-session-1"), access_claims())
+
+    assert user.keycloak_session == "keycloak-session-1"
+
+
+@pytest.mark.parametrize("sid", [None, "", 7], ids=["missing", "empty", "not-text"])
+def test_an_unusable_keycloak_session_is_unknown(validator: TokenValidator, sid: object) -> None:
+    user = validator.signed_in_user(id_claims(sid=sid), access_claims())
+
+    assert user.keycloak_session is None
 
 
 def test_tokens_for_different_users_are_refused(validator: TokenValidator) -> None:

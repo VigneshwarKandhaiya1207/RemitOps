@@ -124,11 +124,11 @@ def test_app_responses_do_not_reveal_the_server_software(app_host: str, path: st
     assert "X-Powered-By" not in headers
 
 
-@pytest.mark.parametrize("path", ["/healthz", "/readyz"])
-def test_health_probes_are_not_reachable_through_the_edge(app_host: str, path: str) -> None:
+@pytest.mark.parametrize("path", ["/healthz", "/readyz", "/auth/backchannel-logout"])
+def test_internal_paths_are_not_reachable_through_the_edge(app_host: str, path: str) -> None:
     status, _ = _send(f"https://{app_host}{path}")
 
-    assert status == 404
+    assert status == 404  # the logout route itself would answer a GET with 405
 
 
 def test_request_bodies_over_one_megabyte_are_refused(app_host: str) -> None:

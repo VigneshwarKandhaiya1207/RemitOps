@@ -123,9 +123,10 @@ def test_both_hosts_are_served_over_https_only() -> None:
 # --- The app -----------------------------------------------------------------------------------
 
 
-def test_health_probes_are_not_routed_through_the_edge() -> None:
+def test_internal_paths_are_not_routed_through_the_edge() -> None:
+    # The health probes are for the operator; back-channel logout is for Keycloak.
     rule = router(APP_HOST)["rule"]
-    assert "!PathRegexp(`^/(healthz|readyz)$`)" in rule
+    assert "!PathRegexp(`^/(healthz|readyz|auth/backchannel-logout)$`)" in rule
 
 
 def test_app_request_bodies_are_limited_to_one_megabyte() -> None:

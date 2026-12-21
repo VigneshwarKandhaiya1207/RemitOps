@@ -9,9 +9,10 @@
 http:
   routers:
     # Health probes report internal state, so they are not public: they answer only on the
-    # operator port (127.0.0.1:8001). Through the edge they get a 404.
+    # operator port (127.0.0.1:8001). Back-channel logout is called by Keycloak, over Compose's
+    # network. Through the edge, all of them get a 404.
     app:
-      rule: "Host(`remitops.localhost`) && !PathRegexp(`^/(healthz|readyz)$`)"
+      rule: "Host(`remitops.localhost`) && !PathRegexp(`^/(healthz|readyz|auth/backchannel-logout)$`)"
       entryPoints: [websecure]
       service: api
       middlewares: [app-headers, app-body-limit]
