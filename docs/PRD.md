@@ -149,7 +149,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTH-1 | All API routes require authentication, including in local development. There is no bypass flag. | P0 |
 | AUTH-2 | OIDC authorization code + PKCE against Keycloak. The realm, clients and roles are defined as code and imported at startup. | P0 |
 | AUTH-3 | The BFF stores access, refresh and ID tokens server-side in Redis. No token is ever sent to the browser or written to localStorage or sessionStorage. | P0 |
-| AUTH-4 | The session cookie is HttpOnly, Secure and SameSite=Strict. State-changing requests require a double-submit CSRF token. | P0 |
+| AUTH-4 | The session cookie is HttpOnly, Secure and SameSite=Strict. State-changing requests require the session's CSRF token in a header (synchronizer token), and are refused when the browser reports another origin. | P0 |
 | AUTH-5 | Access token about 5 minutes. Session idle timeout 30 minutes, absolute timeout 8 hours. Refresh happens server-side when the access token has under 60 seconds left. | P0 |
 | AUTH-6 | Refresh tokens rotate. The session ID rotates on refresh. Roles are re-read from the new token. | P0 |
 | AUTH-7 | Back-channel logout endpoint validates the signed logout token and deletes all sessions for the subject. | P0 |

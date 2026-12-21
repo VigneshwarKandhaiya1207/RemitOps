@@ -1,8 +1,9 @@
-"""Requests with a session, through the real app and a real Redis: /api/v1/me and the cookie.
+"""Requests with a session, through the real app and a real Redis: /api/v1/me, the cookie, CSRF.
 
-What a refresh does is tested in test_refresh.py. Here: who gets in, what they are told, and that
-the browser always receives its new cookie. Every request uses a client of its own, so each test
-decides exactly which cookie is sent.
+What a refresh does is tested in test_refresh.py, and the CSRF rule in tests/unit. Here: who gets
+in, what they are told, that the browser always receives its new cookie, and that no route runs
+for a request that may be forged. Every request uses a client of its own, so each test decides
+exactly which cookie and headers are sent.
 """
 
 import asyncio
@@ -15,6 +16,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.routing import APIRoute
 from redis.asyncio import Redis
+from structlog.testing import capture_logs
 
 from remitops.api import v1
 from remitops.api.app import create_app
@@ -41,13 +43,32 @@ class Site:
     keycloak: RefreshingKeycloak
     sessions: SessionStore
 
-    async def get(self, path: str, session_id: str | None = None) -> httpx2.Response:
-        headers = {"cookie": f"{COOKIE}={session_id}"} if session_id else {}
+    async def get(
+        self, path: str, session_id: str | None = None, **headers: str
+    ) -> httpx2.Response:
+        return await self._send("GET", path, session_id, headers)
+
+    async def post(
+        self, path: str, session_id: str | None = None, **headers: str
+    ) -> httpx2.Response:
+        return await self._send("POST", path, session_id, headers)
+
+    async def _send(
+        self, method: str, path: str, session_id: str | None, headers: dict[str, str]
+    ) -> httpx2.Response:
+        sent = {name.replace("_", "-"): value for name, value in headers.items()}
+        if session_id:
+            sent["cookie"] = f"{COOKIE}={session_id}"
         transport = httpx2.ASGITransport(app=self.app)
         async with httpx2.AsyncClient(
             transport=transport, base_url="https://remitops.localhost"
         ) as browser:
-            return await browser.get(path, headers=headers)
+            return await browser.request(method, path, headers=sent)
+
+    async def csrf_token(self, session_id: str) -> str:
+        """The token as our own page gets it."""
+        token: str = (await self.get("/api/v1/me", session_id)).json()["csrf_token"]
+        return token
 
     async def session_expiring_in(self, seconds: int) -> str:
         return (await session_expiring_in(self.sessions, seconds)).session_id
@@ -102,15 +123,16 @@ async def test_without_a_live_session_the_answer_is_401(site: Site, session_id: 
 
 
 async def test_me_says_who_is_signed_in_and_nothing_else(site: Site) -> None:
-    session_id = await site.session_expiring_in(300)
+    session = await session_expiring_in(site.sessions, 300)
 
-    response = await site.get("/api/v1/me", session_id)
+    response = await site.get("/api/v1/me", session.session_id)
 
     assert response.status_code == 200
-    assert response.json() == {  # no token, no session ID
+    assert response.json() == {  # no OAuth token, no session ID
         "subject": "user-1",
         "roles": ["responder"],
         "teams": ["storefront"],
+        "csrf_token": session.csrf_token,
     }
     assert response.headers["cache-control"] == "no-store"
     assert new_session_id(response) is None  # nothing changed, so no new cookie
@@ -199,3 +221,109 @@ async def test_an_outage_is_a_503_and_the_user_stays_signed_in(site: Site) -> No
     assert response.headers["retry-after"] == "5"
     site.keycloak.token_outage = False
     assert (await site.get("/api/v1/me", session_id)).status_code == 200
+
+
+# --- Requests that change something (CSRF) ---------------------------------------------------
+
+
+@pytest.fixture
+def changes(site: Site) -> list[str]:
+    """Adds a route that changes something, and records for whom it ran."""
+    ran: list[str] = []
+
+    @site.app.post("/test/change")
+    async def change(user: SignedIn) -> None:
+        ran.append(user.subject)
+
+    return ran
+
+
+async def test_our_own_page_can_change_something(site: Site, changes: list[str]) -> None:
+    session_id = await site.session_expiring_in(300)
+    token = await site.csrf_token(session_id)
+
+    response = await site.post(
+        "/test/change", session_id, x_csrf_token=token, sec_fetch_site="same-origin"
+    )
+
+    assert response.status_code == 200
+    assert changes == ["user-1"]
+
+
+async def test_the_session_cookie_alone_changes_nothing(site: Site, changes: list[str]) -> None:
+    # What a forged request looks like: the browser adds the cookie, the attacker has no token.
+    response = await site.post("/test/change", await site.session_expiring_in(300))
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Request refused"}
+    assert changes == []
+
+
+async def test_a_token_from_another_session_is_refused(site: Site, changes: list[str]) -> None:
+    # The attacker has an account, and so a valid token of their own.
+    attackers_token = await site.csrf_token(await site.session_expiring_in(300))
+
+    response = await site.post(
+        "/test/change", await site.session_expiring_in(300), x_csrf_token=attackers_token
+    )
+
+    assert response.status_code == 403
+    assert changes == []
+
+
+async def test_a_change_sent_by_a_neighbouring_subdomain_is_refused(
+    site: Site, changes: list[str]
+) -> None:
+    session_id = await site.session_expiring_in(300)
+    token = await site.csrf_token(session_id)
+
+    response = await site.post(
+        "/test/change", session_id, x_csrf_token=token, sec_fetch_site="same-site"
+    )
+
+    assert response.status_code == 403
+    assert changes == []
+
+
+async def test_without_a_session_a_change_is_a_401(site: Site, changes: list[str]) -> None:
+    # The page then knows to send the user to sign in.
+    assert (await site.post("/test/change")).status_code == 401
+    assert changes == []
+
+
+async def test_an_open_page_keeps_working_across_a_refresh(site: Site, changes: list[str]) -> None:
+    session = await session_expiring_in(site.sessions, 30)
+
+    response = await site.post("/test/change", session.session_id, x_csrf_token=session.csrf_token)
+
+    assert response.status_code == 200
+    new = new_session_id(response)
+    assert new
+    assert await site.csrf_token(new) == session.csrf_token
+
+
+async def test_a_refused_change_still_delivers_the_new_cookie(
+    site: Site, changes: list[str]
+) -> None:
+    response = await site.post("/test/change", await site.session_expiring_in(30))
+
+    assert response.status_code == 403
+    assert new_session_id(response)
+
+
+async def test_another_origin_is_never_allowed_to_read_an_answer(site: Site) -> None:
+    # The token is only a secret because browsers keep this answer from other origins. That ends
+    # the day someone adds a permissive CORS header.
+    response = await site.get(
+        "/api/v1/me", await site.session_expiring_in(300), origin="https://evil.example"
+    )
+
+    assert not [name for name in response.headers if name.startswith("access-control-")]
+
+
+async def test_a_refused_change_is_logged_without_the_token(site: Site, changes: list[str]) -> None:
+    with capture_logs() as logs:
+        await site.post("/test/change", await site.session_expiring_in(300), x_csrf_token="w" * 43)
+
+    assert any("CSRF" in str(line.get("reason")) for line in logs)
+    assert "w" * 43 not in str(logs)

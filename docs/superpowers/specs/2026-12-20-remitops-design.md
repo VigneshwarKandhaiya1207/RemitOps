@@ -90,7 +90,7 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 | `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. |
 | `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes every session of the subject. |
 | `GET /auth/verify` | Used by Traefik ForwardAuth to protect Flower and Grafana by role. |
-| `GET /api/v1/me` | Current principal: subject, display name, roles, teams, capabilities. |
+| `GET /api/v1/me` | Current principal: subject, display name, roles, teams, capabilities, and the CSRF token. |
 
 ### 4.2 Redis keys (core instance)
 
@@ -109,9 +109,11 @@ Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM t
 
 1. Read the cookie, load `sess:{sid}`. If it's missing or past absolute expiry, return 401.
 2. If the access token expires in under 60 seconds, take the refresh lock, read the session again (another request may just have refreshed it) and refresh. On success: verify the new tokens, re-read roles and teams from them and **rotate the session ID** (new key, new cookie, old key deleted). If another request holds the lock, carry on with a token that is still valid, or wait for the new one if it has expired.
-3. For unsafe methods, compare `X-CSRF-Token` with the session's token in constant time.
+3. For every method except GET, HEAD and OPTIONS, run the CSRF check (below). 403 if it fails.
 4. Build an immutable `Principal(subject, roles, teams, session_id)` and pass it to the route. It holds no tokens.
 5. Slide the idle TTL.
+
+**CSRF.** The browser attaches the session cookie to a request whoever caused it. SameSite=Strict keeps it away from other sites, but a neighbouring subdomain counts as the same site. A change therefore has to pass two independent checks: `Sec-Fetch-Site`, if the browser sends it, must be `same-origin`, and `X-CSRF-Token` must equal the token in the session, compared in constant time. This is a synchronizer token, stored on the server; a double-submit token is compared with a cookie, which a neighbouring subdomain may be able to plant. The check runs inside the dependency that returns the principal, so no route can act for a user without it. Two rules follow: a GET route never changes anything, and no CORS header is ever added, because the token is a secret only while other origins cannot read `/api/v1/me`. A script inside our own page (XSS) could read it; the Content-Security-Policy is the defence there.
 
 **Handover.** Deleting the old session ID at once would sign out requests that were already on their way with it. For 30 seconds the old ID therefore leads to the new session, and any answer to it carries the new cookie again. Signing out with the old ID ends the new session as well. A middleware adds the cookie, so that it is also sent with a refused request.
 
@@ -541,7 +543,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 ## 12. Web application
 
 - Vite, React, TypeScript in strict mode, Tailwind, Radix UI primitives, TanStack Query, React Router.
-- One `api()` wrapper: same-origin `fetch` with `credentials: "same-origin"`, sends the CSRF header on unsafe methods, and on 401 sends the user to `/auth/login?return=<current path>`.
+- One `api()` wrapper: same-origin `fetch` with `credentials: "same-origin"`, sends the CSRF header on unsafe methods, and on 401 sends the user to `/auth/login?next=<current path>`.
 - Nothing is stored in localStorage or sessionStorage. The CSRF token is held in memory, from `/api/v1/me`.
 - The chat stream uses `fetch` with a streamed body reader on a POST. The route is CSRF-protected, and the reader parses SSE frames.
 - The UI hides controls the user lacks, using the capabilities from `/me`. That is a convenience only; the server enforces everything.
