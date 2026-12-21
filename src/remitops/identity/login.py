@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from redis.asyncio import Redis
 
 SECRET_BYTES = 32  # 256 bits; 43 base64url characters
+LOGIN_SECONDS = 300  # how long a login may take: the Redis entry and the login cookie
 STATE = re.compile(r"[A-Za-z0-9_-]{43}")
 HOME = "/"
 MAX_RETURN_PATH = 2048
@@ -63,7 +64,7 @@ class LoginState:
 
 
 class LoginStateStore:
-    def __init__(self, redis: Redis, *, ttl_seconds: int = 300) -> None:
+    def __init__(self, redis: Redis, *, ttl_seconds: int = LOGIN_SECONDS) -> None:
         self._redis = redis
         self._ttl = ttl_seconds
 

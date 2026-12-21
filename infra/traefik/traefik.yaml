@@ -43,5 +43,10 @@ accessLog:
   format: json
   fields:
     defaultMode: keep
+    # Both include the query string, which carries authorization codes during a login. The API's
+    # own log and the traces record the path without it.
+    names:
+      RequestPath: drop
+      RequestLine: drop
     headers:
       defaultMode: drop

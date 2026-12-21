@@ -147,6 +147,7 @@ jobs:
           REMITOPS_JAEGER_URL: http://127.0.0.1:16686
           REMITOPS_APP_URL: https://remitops.localhost
           REMITOPS_KEYCLOAK_URL: https://auth.remitops.localhost
+          REMITOPS_PLATFORM_REDIS_URL: redis://127.0.0.1:6379/0
           # The CA the certs service just issued: HTTPS is verified, never switched off.
           REMITOPS_TLS_CA: infra/tls/export/remitops-local-ca.crt
 

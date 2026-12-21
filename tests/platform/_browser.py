@@ -25,12 +25,20 @@ def env(name: str) -> str:
 class Browser:
     def __init__(self) -> None:
         self._http = httpx2.Client(verify=tls_context(), follow_redirects=False, timeout=10)
+        self.received: list[httpx2.Response] = []  # everything any server sent this browser
 
     def get(self, url: str) -> httpx2.Response:
-        return self._http.get(url)
+        return self._keep(self._http.get(url))
 
     def post(self, url: str, form: Mapping[str, str]) -> httpx2.Response:
-        return self._http.post(url, data=dict(form))
+        return self._keep(self._http.post(url, data=dict(form)))
+
+    def cookie(self, name: str) -> str | None:
+        return self._http.cookies.get(name)
+
+    def _keep(self, response: httpx2.Response) -> httpx2.Response:
+        self.received.append(response)
+        return response
 
     def sign_in(self, authorization_url: str, username: str) -> str:
         """Sign in on Keycloak's page as a demo user; return where Keycloak redirects next."""

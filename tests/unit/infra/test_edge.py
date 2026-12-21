@@ -94,6 +94,12 @@ def test_access_logs_drop_request_headers() -> None:
     assert headers["defaultMode"] == "drop"
 
 
+@pytest.mark.parametrize("field", ["RequestPath", "RequestLine"])
+def test_access_logs_drop_the_request_path(field: str) -> None:
+    # Both include the query string, which carries authorization codes during a login.
+    assert static()["accessLog"]["fields"]["names"][field] == "drop"
+
+
 def test_anonymous_usage_reporting_is_off() -> None:
     assert static()["global"]["sendAnonymousUsage"] is False
 

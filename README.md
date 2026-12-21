@@ -4,7 +4,7 @@
 
 RemitOps is a public reference implementation of governed AI agents for IT operations: multi-agent incident triage and remediation where every permission check and guardrail is enforced deterministically in code, never delegated to the language model.
 
-> **Status:** the foundation (Sprint 0) is in place; everything else below is planned and marked as such. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
+> **Status:** the foundation and sign-in are in place; what is still planned is marked as such. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
 
 ## The model proposes, code decides
 
@@ -28,6 +28,7 @@ An agent that investigates incidents for people with different permissions must 
 - **Traces**: an OpenTelemetry Collector and Jaeger, in an optional overlay.
 - **Edge**: Traefik as the only public entrance, serving `https://remitops.localhost` (the app) and `https://auth.remitops.localhost` (Keycloak) with TLS 1.2+ and strict SNI, security headers (HSTS, a strict Content-Security-Policy and others), no server-software headers, a 1 MB request body limit, and health probes kept off the public side. Certificates come from a local CA that is name-constrained to `*.localhost`, so its key could not be used for any real site.
 - **Identity provider**: Keycloak, configured entirely by a realm file in the repository: six roles, team groups, a web client limited to the authorization code flow with PKCE, client-credentials service accounts, short-lived tokens with rotating refresh tokens, a password policy and brute-force protection. Every one of those settings is checked by tests, against the file and against the running Keycloak.
+- **Sign-in**: the OpenID Connect authorization code flow with PKCE, run by the API, so tokens never reach the browser. The browser holds one `HttpOnly`, `SameSite=Strict` session cookie; the tokens stay in Redis, encrypted with AES-256-GCM. Each login works once, only in the browser that started it, and token signatures, issuer, audience and nonce are verified before a session exists. Query strings, which carry the one-time code, are kept out of the API's access log, the traces and the edge's log.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres and Redis, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
 ## Quick start
@@ -95,6 +96,8 @@ Keycloak runs at <https://auth.remitops.localhost> with the `remitops` realm imp
 - Account console (sign in as a demo user): <https://auth.remitops.localhost/realms/remitops/account>
 - Admin console: <https://auth.remitops.localhost/admin>, user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`
 
+To sign in to RemitOps itself, open <https://remitops.localhost/auth/login>. Until the web UI is built, a successful sign-in lands on `/` with a 404 and a `__Host-remitops_session` cookie.
+
 The realm is imported on first start only; Keycloak keeps an existing realm. After changing the realm file, recreate Keycloak's database: `dc rm -sf keycloak keycloak-db && docker volume rm remitops_keycloak-db && dc up -d --wait`.
 
 ### Run the API outside Docker
@@ -103,7 +106,7 @@ The realm is imported on first start only; Keycloak keeps an existing realm. Aft
 uv run uvicorn --factory remitops.api.app:create_app --port 8000
 ```
 
-It reads `.env` from the repository root, so point the URLs there at the Compose ports (`localhost:5433`, `6379`, `6380`, `7687`), which is what `.env.example` already does.
+It reads `.env` from the repository root, so point the URLs there at the Compose ports (`localhost:5433`, `6379`, `6380`, `7687`), which is what `.env.example` already does. It refuses to start without the session key and the `REMITOPS_OIDC__` settings. Logins complete only through <https://remitops.localhost>, which leads to the API container.
 
 ## Running the checks
 
@@ -130,18 +133,19 @@ docker rm -f remitops-pg-it remitops-redis-it   # when you are done
 
 Without `REMITOPS_TEST_ADMIN_URL` the Postgres tests are skipped, and without `REMITOPS_TEST_REDIS_URL` the Redis tests; skipped, not failed. CI always runs both.
 
-**Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public) and Keycloak (which flows each client may use, and what a demo user's tokens contain). HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
+**Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, probes not public), Keycloak (which flows each client may use, and what a demo user's tokens contain) and signing in end to end (the session created, no token sent to the browser, replayed and foreign callbacks refused). HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 
 ```bash
 dco up -d --build --wait
 export $(grep -E '^REMITOPS_KEYCLOAK_[A-Z_]+=' .env | xargs)   # client secrets, demo password
-REMITOPS_TLS_CA=infra/tls/export/remitops-local-ca.crt \
+REMITOPS_TLS_CA="$(git rev-parse --show-toplevel)/infra/tls/export/remitops-local-ca.crt" \
   REMITOPS_APP_URL=https://remitops.localhost REMITOPS_KEYCLOAK_URL=https://auth.remitops.localhost \
   REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
-  uv run pytest -m platform -v      # 23 passed
+  REMITOPS_PLATFORM_REDIS_URL=redis://127.0.0.1:6379/0 \
+  uv run pytest -m platform -v      # 36 passed
 ```
 
-A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests. The `export` line takes only the Keycloak variables from `.env`, not the whole file.
+A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge and sign-in tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests, without `REMITOPS_PLATFORM_REDIS_URL` the two sign-in tests that look up the session (they only read). The `export` line takes only the Keycloak variables from `.env`, not the whole file.
 
 **Secret scan of the full history**, as CI runs it:
 

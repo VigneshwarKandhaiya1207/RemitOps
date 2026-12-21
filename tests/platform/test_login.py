@@ -1,0 +1,133 @@
+"""Signing in, end to end: a browser, the HTTPS edge, the API, Redis and the real Keycloak.
+
+Nothing is replaced here. Skipped unless REMITOPS_APP_URL, REMITOPS_PLATFORM_REDIS_URL,
+REMITOPS_TLS_CA and REMITOPS_KEYCLOAK_DEMO_PASSWORD are set. Redis is only ever read, so these
+tests can run against the stack you are using; the sessions they create expire on their own.
+"""
+
+import json
+import re
+from collections.abc import Iterator
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from redis import Redis
+
+from remitops.identity.session import session_key
+from tests.platform._browser import Browser, env
+
+pytestmark = pytest.mark.platform
+
+SESSION_COOKIE = "__Host-remitops_session"
+LOGIN_COOKIE = "__Host-remitops_login"
+JWT = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]*")
+
+
+@pytest.fixture
+def app_url() -> str:
+    return env("REMITOPS_APP_URL").rstrip("/")
+
+
+@pytest.fixture
+def redis() -> Iterator[Redis]:
+    url = env("REMITOPS_PLATFORM_REDIS_URL")
+    with Redis.from_url(url, socket_timeout=5, decode_responses=True) as client:
+        yield client
+
+
+def start(browser: Browser, app_url: str, path: str = "/auth/login") -> str:
+    """Open the login route; return the Keycloak address it sends the browser to."""
+    response = browser.get(f"{app_url}{path}")
+    assert response.status_code == 303
+    return response.headers["location"]
+
+
+def sign_in(browser: Browser, app_url: str, username: str, path: str = "/auth/login") -> str:
+    """Sign in through Keycloak's page; return the callback address, not opened yet."""
+    callback = browser.sign_in(start(browser, app_url, path), username)
+    assert callback.startswith(f"{app_url}/auth/callback?")
+    return callback
+
+
+def test_signing_in_creates_a_session_with_the_users_role_and_team(
+    app_url: str, redis: Redis
+) -> None:
+    browser = Browser()
+
+    landed = browser.get(sign_in(browser, app_url, "sam.responder", "/auth/login?next=/incidents"))
+
+    assert landed.status_code == 303
+    assert landed.headers["location"] == "/incidents"
+    session_id = browser.cookie(SESSION_COOKIE)
+    assert session_id
+    # Only these fields: the record also holds the encrypted tokens, which are not text.
+    roles, teams = redis.hmget(session_key(session_id), "roles", "teams")
+    assert json.loads(roles) == ["responder"]
+    assert json.loads(teams) == ["storefront"]
+    assert browser.cookie(LOGIN_COOKIE) is None
+
+
+def test_the_session_cookie_keeps_its_protections_through_the_edge(app_url: str) -> None:
+    browser = Browser()
+
+    landed = browser.get(sign_in(browser, app_url, "vera.viewer"))
+
+    [header] = [
+        value
+        for value in landed.headers.get_list("set-cookie")
+        if value.startswith(f"{SESSION_COOKIE}=")
+    ]
+    attributes = {part.strip().lower() for part in header.split(";")[1:]}
+    assert attributes == {"httponly", "secure", "samesite=strict", "path=/"}
+
+
+def test_no_token_ever_reaches_the_browser(app_url: str) -> None:
+    browser = Browser()
+
+    callback = sign_in(browser, app_url, "vera.viewer")
+    browser.get(callback)
+
+    # Keycloak hands the browser a one-time code and nothing it could use as a token.
+    assert "code" in parse_qs(urlsplit(callback).query)
+    assert not JWT.search(callback)
+    app_host = urlsplit(app_url).hostname
+    from_the_app = [reply for reply in browser.received if reply.url.host == app_host]
+    assert len(from_the_app) == 2  # the login redirect and the callback
+    for reply in from_the_app:
+        assert not JWT.search(f"{reply.headers} {reply.text}")
+
+
+def test_a_callback_works_only_once(app_url: str) -> None:
+    browser = Browser()
+    callback = sign_in(browser, app_url, "vera.viewer")
+    assert browser.get(callback).status_code == 303
+
+    assert browser.get(callback).status_code == 400
+
+
+def test_a_callback_link_sent_to_someone_else_does_not_sign_them_in(app_url: str) -> None:
+    # Login CSRF: the attacker signs in as themselves and sends the victim the callback link.
+    link = sign_in(Browser(), app_url, "vera.viewer")
+    victim = Browser()
+
+    response = victim.get(link)
+
+    assert response.status_code == 400
+    assert victim.cookie(SESSION_COOKIE) is None
+
+
+def test_signing_in_again_replaces_the_session(app_url: str, redis: Redis) -> None:
+    browser = Browser()
+    browser.get(sign_in(browser, app_url, "vera.viewer"))
+    first = browser.cookie(SESSION_COOKIE)
+    assert first
+
+    # Single sign-on: Keycloak still knows this browser and redirects back without asking.
+    again = browser.get(start(browser, app_url))
+    assert again.status_code == 302
+    browser.get(again.headers["location"])
+
+    second = browser.cookie(SESSION_COOKIE)
+    assert second and second != first
+    assert redis.exists(session_key(first)) == 0
+    assert redis.exists(session_key(second)) == 1

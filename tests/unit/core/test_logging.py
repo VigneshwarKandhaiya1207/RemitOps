@@ -118,3 +118,32 @@ def test_exception_tracebacks_are_redacted(capsys: pytest.CaptureFixture[str]) -
     line = last_line(capsys)
     assert "ConnectionError" in line["exception"]
     assert "r3dis" not in json.dumps(line)
+
+
+def test_access_log_lines_have_no_query_string(capsys: pytest.CaptureFixture[str]) -> None:
+    # The login callback carries an authorization code and the state in its query string.
+    configure_logging("INFO")
+    # Exactly how uvicorn logs a request.
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d',
+        "172.18.0.5:51000",
+        "GET",
+        "/auth/callback?code=c0de-value&state=st4te-value",
+        "1.1",
+        303,
+    )
+
+    line = last_line(capsys)
+    assert line["event"] == '172.18.0.5:51000 - "GET /auth/callback HTTP/1.1" 303'
+    assert "c0de-value" not in json.dumps(line)
+
+
+def test_access_log_lines_without_a_query_string_are_unchanged(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging("INFO")
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "172.18.0.5:51000", "GET", "/readyz", "1.1", 200
+    )
+
+    assert last_line(capsys)["event"] == '172.18.0.5:51000 - "GET /readyz HTTP/1.1" 200'
