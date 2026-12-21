@@ -183,3 +183,90 @@ def test_placeholder_session_key_rejected_outside_local(env: pytest.MonkeyPatch)
     env.setenv("REMITOPS_SESSION__ENCRYPTION_KEY", "change-me-local-only-session-encryption-key")
     with pytest.raises(ValidationError, match="placeholder"):
         load()
+
+
+# --- OIDC (the BFF's client at Keycloak) ------------------------------------------------------
+
+ISSUER = "https://auth.remitops.localhost/realms/remitops"
+OIDC_ENV = {
+    "REMITOPS_OIDC__ISSUER": ISSUER,
+    "REMITOPS_OIDC__CLIENT_SECRET": "bff-secret-local-only",
+    "REMITOPS_OIDC__REDIRECT_URI": "https://remitops.localhost/auth/callback",
+}
+
+
+@pytest.fixture
+def oidc_env(env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for key, value in OIDC_ENV.items():
+        env.setenv(key, value)
+    return env
+
+
+def test_oidc_settings_are_optional_for_processes_without_logins(env: pytest.MonkeyPatch) -> None:
+    # Only the API holds the BFF's client secret.
+    assert load().oidc is None
+
+
+def test_requiring_missing_oidc_settings_names_the_variable(env: pytest.MonkeyPatch) -> None:
+    with pytest.raises(RuntimeError, match="REMITOPS_OIDC__ISSUER is not set"):
+        load().require_oidc()
+
+
+def test_oidc_settings_load_with_defaults(oidc_env: pytest.MonkeyPatch) -> None:
+    oidc = load().require_oidc()
+
+    assert oidc.issuer == ISSUER
+    assert oidc.client_id == "remitops-bff"
+    assert oidc.internal_url is None
+    assert oidc.http_timeout_seconds == 5.0
+    # Without an internal URL, discovery goes to the issuer itself.
+    assert oidc.discovery_url() == f"{ISSUER}/.well-known/openid-configuration"
+
+
+def test_discovery_uses_the_internal_url_when_set(oidc_env: pytest.MonkeyPatch) -> None:
+    # Containers reach Keycloak on the Docker network; the issuer stays the public https URL.
+    oidc_env.setenv("REMITOPS_OIDC__INTERNAL_URL", "http://keycloak:8080/realms/remitops")
+
+    oidc = load().require_oidc()
+
+    assert oidc.issuer == ISSUER
+    assert oidc.discovery_url() == (
+        "http://keycloak:8080/realms/remitops/.well-known/openid-configuration"
+    )
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "message"),
+    [
+        ("REMITOPS_OIDC__ISSUER", "http://auth.remitops.localhost/realms/remitops", "https://"),
+        ("REMITOPS_OIDC__ISSUER", f"{ISSUER}/", "trailing slash"),
+        ("REMITOPS_OIDC__REDIRECT_URI", "http://remitops.localhost/auth/callback", "https://"),
+        ("REMITOPS_OIDC__INTERNAL_URL", "keycloak:8080/realms/remitops", "http:// or https://"),
+        ("REMITOPS_OIDC__INTERNAL_URL", "http://keycloak:8080/realms/remitops/", "trailing slash"),
+    ],
+    ids=["http-issuer", "issuer-slash", "http-redirect", "internal-scheme", "internal-slash"],
+)
+def test_oidc_urls_are_validated(
+    oidc_env: pytest.MonkeyPatch, variable: str, value: str, message: str
+) -> None:
+    oidc_env.setenv(variable, value)
+    with pytest.raises(ValidationError, match=message):
+        load()
+
+
+@pytest.mark.parametrize("timeout", ["0", "0.1", "31"])
+def test_oidc_timeout_is_bounded(oidc_env: pytest.MonkeyPatch, timeout: str) -> None:
+    oidc_env.setenv("REMITOPS_OIDC__HTTP_TIMEOUT_SECONDS", timeout)
+    with pytest.raises(ValidationError, match="http_timeout_seconds"):
+        load()
+
+
+def test_oidc_client_secret_is_not_rendered(oidc_env: pytest.MonkeyPatch) -> None:
+    assert "bff-secret-local-only" not in repr(load())
+
+
+def test_placeholder_client_secret_rejected_outside_local(oidc_env: pytest.MonkeyPatch) -> None:
+    oidc_env.setenv("REMITOPS_ENV", "ci")
+    oidc_env.setenv("REMITOPS_OIDC__CLIENT_SECRET", "change-me-local-only-bff-secret")
+    with pytest.raises(ValidationError, match="placeholder"):
+        load()

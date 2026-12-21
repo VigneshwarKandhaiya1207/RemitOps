@@ -114,6 +114,44 @@ def _decode_key(text: str) -> bytes:
         return b""
 
 
+class OidcSettings(_Group):
+    """The BFF's OpenID Connect client at Keycloak."""
+
+    # Must equal the tokens' iss claim exactly, so no trailing slash.
+    issuer: str
+    # Where this process reaches Keycloak for discovery, tokens and keys: inside the Docker
+    # network, e.g. http://keycloak:8080/realms/remitops. None means the issuer itself.
+    internal_url: str | None = None
+    client_id: str = "remitops-bff"
+    client_secret: SecretStr
+    redirect_uri: str
+    http_timeout_seconds: float = Field(default=5.0, ge=0.5, le=30)
+
+    @field_validator("issuer", "redirect_uri")
+    @classmethod
+    def _https(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("the issuer and redirect URI must start with https://")
+        return value
+
+    @field_validator("internal_url")
+    @classmethod
+    def _http_or_https(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith(("http://", "https://")):
+            raise ValueError("the internal URL must start with http:// or https://")
+        return value
+
+    @field_validator("issuer", "internal_url")
+    @classmethod
+    def _no_trailing_slash(cls, value: str | None) -> str | None:
+        if value is not None and value.endswith("/"):
+            raise ValueError("the issuer and internal URL must not end with a trailing slash")
+        return value
+
+    def discovery_url(self) -> str:
+        return f"{self.internal_url or self.issuer}/.well-known/openid-configuration"
+
+
 class TelemetrySettings(_Group):
     enabled: bool = True
     otlp_endpoint: str = "http://localhost:4317"
@@ -136,8 +174,9 @@ class Settings(BaseSettings):
     redis: RedisSettings
     graph: GraphSettings
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
-    # Only processes that sign users in (the API) are given the session key.
+    # Only processes that sign users in (the API) are given the session key and the client secret.
     session: SessionSettings | None = None
+    oidc: OidcSettings | None = None
 
     def require_session(self) -> SessionSettings:
         """The session settings, for code that handles logins. Fails with the variable to set."""
@@ -147,6 +186,15 @@ class Settings(BaseSettings):
                 "that encrypts their tokens"
             )
         return self.session
+
+    def require_oidc(self) -> OidcSettings:
+        """The OIDC settings, for code that handles logins. Fails with the variable to set."""
+        if self.oidc is None:
+            raise RuntimeError(
+                "REMITOPS_OIDC__ISSUER is not set: signing users in needs the BFF's client "
+                "settings (issuer, client secret, redirect URI)"
+            )
+        return self.oidc
 
     @model_validator(mode="after")
     def _no_placeholder_secrets_outside_local(self) -> Self:
