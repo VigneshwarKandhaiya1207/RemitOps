@@ -1,4 +1,4 @@
-"""infra/compose.yaml, checked as data: which service holds which sign-in secret.
+"""infra/compose.yaml, checked as data: who holds which sign-in secret, and what starts when.
 
 The values that have to agree across files (the issuer, the redirect URI, the client secret) are
 compared here, because a mismatch only shows up as a login that fails.
@@ -61,3 +61,31 @@ def test_the_redirect_uri_is_the_one_keycloak_allows() -> None:
     bff = next(client for client in realm["clients"] if client["clientId"] == "remitops-bff")
 
     assert [environment("api")["REMITOPS_OIDC__REDIRECT_URI"]] == bff["redirectUris"]
+
+
+# --- The policy ------------------------------------------------------------------------------
+
+
+def test_the_api_starts_only_after_the_policy_version_is_recorded() -> None:
+    *_, script = services()["setup"]["command"]
+
+    # Joined with &&: the first step that fails stops the rest, and with it the deployment.
+    assert script.split(" && ") == [
+        "python -m remitops.core.db_bootstrap",
+        "alembic upgrade head",
+        "python -m remitops.harness.policy_versions",
+    ]
+    assert services()["api"]["depends_on"]["setup"] == {
+        "condition": "service_completed_successfully"
+    }
+
+
+def test_setup_and_the_api_use_the_policy_inside_one_image() -> None:
+    # Both read the copy in the image, so what was recorded is what runs.
+    dockerfile = (INFRA_DIR.parent / "Dockerfile").read_text("utf-8")
+
+    assert "COPY policy ./policy" in dockerfile.splitlines()
+    assert services()["setup"]["image"] == services()["api"]["image"]
+    for service in ("setup", "api"):
+        assert "volumes" not in services()[service]
+        assert "REMITOPS_POLICY_PATH" not in environment(service)

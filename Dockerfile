@@ -1,9 +1,9 @@
 # RemitOps API image.
 #
 # Two stages: "build" installs the locked dependencies and the package with uv; "runtime" receives
-# only the finished virtual environment and the migrations. The runtime has no uv, no pip and no
-# build tools, runs as an unprivileged user, and every base image is pinned by digest (a tag can
-# be moved to different contents; a digest cannot).
+# only the finished virtual environment, the migrations and the policy. The runtime has no uv, no
+# pip and no build tools, runs as an unprivileged user, and every base image is pinned by digest
+# (a tag can be moved to different contents; a digest cannot).
 #
 #   docker build -t remitops-api:dev .
 
@@ -43,6 +43,7 @@ WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
+COPY policy ./policy
 
 USER 10001
 EXPOSE 8000
