@@ -1,4 +1,4 @@
-"""Requests with a session, through the real app and a real Redis: /api/v1/me, the cookie, CSRF.
+"""Requests with a session, through the real app and a real Redis: /me, the cookie, CSRF, logout.
 
 What a refresh does is tested in test_refresh.py, and the CSRF rule in tests/unit. Here: who gets
 in, what they are told, that the browser always receives its new cookie, and that no route runs
@@ -10,6 +10,7 @@ import asyncio
 import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from urllib.parse import parse_qs
 
 import httpx2
 import pytest
@@ -327,3 +328,102 @@ async def test_a_refused_change_is_logged_without_the_token(site: Site, changes:
 
     assert any("CSRF" in str(line.get("reason")) for line in logs)
     assert "w" * 43 not in str(logs)
+
+
+# --- Signing out -----------------------------------------------------------------------------
+
+
+async def test_signing_out_ends_the_session_here_and_at_keycloak(site: Site) -> None:
+    session = await session_expiring_in(site.sessions, 300)
+
+    response = await site.post("/auth/logout", session.session_id, x_csrf_token=session.csrf_token)
+
+    assert response.status_code == 204
+    assert response.headers["cache-control"] == "no-store"
+    [header] = response.headers.get_list("set-cookie")
+    assert header.startswith(f'{COOKIE}="";')  # the browser drops the cookie
+    assert (await site.get("/api/v1/me", session.session_id)).status_code == 401
+    request = site.keycloak.requests[-1]
+    assert request.url.path.endswith("/logout")
+    assert parse_qs(request.content.decode()) == {"refresh_token": ["refresh-token-1"]}
+
+
+async def test_signing_out_works_while_keycloak_is_down(site: Site) -> None:
+    # Even with an expired token, when every other request gets a 503.
+    session = await session_expiring_in(site.sessions, -30)
+    site.keycloak.token_outage = True
+    site.keycloak.logout_reply = httpx2.Response(503)
+
+    response = await site.post("/auth/logout", session.session_id, x_csrf_token=session.csrf_token)
+
+    assert response.status_code == 204
+    assert await site.sessions.load(session.session_id) is None
+
+
+@pytest.mark.parametrize("from_neighbour", [False, True], ids=["no-token", "same-site"])
+async def test_another_page_cannot_sign_the_user_out(site: Site, from_neighbour: bool) -> None:
+    session = await session_expiring_in(site.sessions, 300)
+    proof = {"x_csrf_token": session.csrf_token, "sec_fetch_site": "same-site"}
+
+    response = await site.post(
+        "/auth/logout", session.session_id, **(proof if from_neighbour else {})
+    )
+
+    assert response.status_code == 403
+    assert "set-cookie" not in response.headers
+    assert await site.sessions.load(session.session_id) is not None
+    assert site.keycloak.count("/logout") == 0
+
+
+@pytest.mark.parametrize("session_id", [None, "x" * 43], ids=["no-cookie", "already-over"])
+async def test_signing_out_without_a_session_is_fine(site: Site, session_id: str | None) -> None:
+    # The user wanted to be signed out, and is: a second click must not show an error.
+    response = await site.post("/auth/logout", session_id)
+
+    assert response.status_code == 204
+    assert site.keycloak.count("/logout") == 0
+
+
+async def test_signing_out_leaves_the_users_other_sessions_alone(site: Site) -> None:
+    phone = await session_expiring_in(site.sessions, 300)
+    laptop = await session_expiring_in(site.sessions, 300)
+
+    response = await site.post("/auth/logout", phone.session_id, x_csrf_token=phone.csrf_token)
+
+    assert response.status_code == 204
+    assert await site.sessions.load(phone.session_id) is None
+    assert await site.sessions.load(laptop.session_id) is not None
+
+
+async def test_signing_out_just_after_a_refresh_ends_the_new_session(site: Site) -> None:
+    old = await session_expiring_in(site.sessions, 30)
+    new = new_session_id(await site.get("/api/v1/me", old.session_id))
+    assert new
+
+    # Sent before the browser had the new cookie.
+    response = await site.post("/auth/logout", old.session_id, x_csrf_token=old.csrf_token)
+
+    assert response.status_code == 204
+    assert await site.sessions.load(new) is None
+    # Keycloak is told with the current refresh token; the old one is used up.
+    sent = parse_qs(site.keycloak.requests[-1].content.decode())
+    assert sent == {"refresh_token": ["refresh-token-2"]}
+
+
+async def test_a_link_cannot_sign_the_user_out(site: Site) -> None:
+    session_id = await site.session_expiring_in(300)
+
+    assert (await site.get("/auth/logout", session_id)).status_code == 405
+    assert await site.sessions.load(session_id) is not None
+
+
+async def test_a_keycloak_session_that_could_not_be_ended_is_logged(site: Site) -> None:
+    session = await session_expiring_in(site.sessions, 300)
+    site.keycloak.logout_reply = httpx2.Response(503)
+
+    with capture_logs() as logs:
+        await site.post("/auth/logout", session.session_id, x_csrf_token=session.csrf_token)
+
+    assert any("503" in str(line.get("reason")) for line in logs)
+    for secret in ("refresh-token-1", session.session_id, session.csrf_token):
+        assert secret not in str(logs)

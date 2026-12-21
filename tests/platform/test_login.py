@@ -157,3 +157,21 @@ def test_no_other_origin_may_read_the_csrf_token(app_url: str) -> None:
     assert response.status_code == 200
     assert response.json()["csrf_token"]
     assert not [name for name in response.headers if name.startswith("access-control-")]
+
+
+def test_signing_out_ends_the_session_here_and_at_keycloak(app_url: str) -> None:
+    browser = Browser()
+    browser.get(sign_in(browser, app_url, "vera.viewer"))
+    token = browser.get(f"{app_url}/api/v1/me").json()["csrf_token"]
+    assert browser.post(f"{app_url}/auth/logout", {}).status_code == 403  # no CSRF token
+
+    response = browser.post(f"{app_url}/auth/logout", {}, x_csrf_token=token)
+
+    assert response.status_code == 204
+    assert browser.cookie(SESSION_COOKIE) is None
+    assert browser.get(f"{app_url}/api/v1/me").status_code == 401
+    # Keycloak asks for the password again. Were its session still alive, it would redirect
+    # straight back (302), as it does in test_signing_in_again_replaces_the_session.
+    login_page = browser.get(start(browser, app_url))
+    assert login_page.status_code == 200
+    assert "kc-form-login" in login_page.text

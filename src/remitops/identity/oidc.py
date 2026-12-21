@@ -1,4 +1,4 @@
-"""The BFF's OpenID Connect client: discovery, signing keys, code exchange, refresh, verification.
+"""The BFF's OpenID Connect client: discovery, keys, code exchange, refresh, sign-out, verification.
 
 Trust starts from one configured value, the issuer. Everything Keycloak's discovery document
 says is checked against it before use: the browser is sent only to the issuer, and the client
@@ -51,6 +51,7 @@ class ProviderMetadata:
     authorization_endpoint: str
     token_endpoint: str
     jwks_uri: str
+    end_session_endpoint: str
 
 
 class OidcClient:
@@ -120,6 +121,18 @@ class OidcClient:
             raise OidcError(reason)
         return _tokens(_json_object(response))
 
+    async def end_session(self, refresh_token: str) -> None:
+        """End the user's Keycloak session, so the next sign-in asks for the password again.
+
+        Sent from here rather than by redirecting the browser, which would put the ID token in a
+        URL. A session that is already over counts as success.
+        """
+        metadata = await self.metadata()
+        response = await self._post(metadata.end_session_endpoint, {"refresh_token": refresh_token})
+        already_over = response.status_code == 400 and _oauth_error(response) == "invalid_grant"
+        if response.status_code not in (200, 204) and not already_over:
+            raise OidcError(f"sign-out failed: {_status_and_error(response)}")
+
     async def keys(self, *, refresh: bool = False) -> Mapping[str, jwt.PyJWK]:
         """Keycloak's RSA signing keys by key ID, cached. A forced refresh is rate-limited."""
         async with self._keys_lock:
@@ -166,30 +179,47 @@ class OidcClient:
         if document.get("issuer") != issuer:
             raise OidcError(f"discovery names another issuer: {document.get('issuer')!r}")
         endpoints = [
-            document.get(name) for name in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+            document.get(name)
+            for name in (
+                "authorization_endpoint",
+                "token_endpoint",
+                "jwks_uri",
+                "end_session_endpoint",
+            )
         ]
         if not all(isinstance(endpoint, str) for endpoint in endpoints):
             raise OidcError("discovery document is incomplete")
-        authorization, token, jwks = (str(endpoint) for endpoint in endpoints)
+        authorization, token, jwks, end_session = (str(endpoint) for endpoint in endpoints)
         if not authorization.startswith(f"{issuer}/"):
             raise OidcError(f"login page is not the issuer's: {authorization!r}")
-        trusted = tuple(f"{base}/" for base in (issuer, self._settings.internal_url) if base)
-        for endpoint in (token, jwks):
+        internal = self._settings.internal_url
+        trusted = tuple(f"{base}/" for base in (issuer, internal) if base)
+        for endpoint in (token, jwks, end_session):
             if not endpoint.startswith(trusted):
                 raise OidcError(f"endpoint outside the issuer: {endpoint!r}")
+        if internal and end_session.startswith(f"{issuer}/"):
+            # Keycloak publishes the browser's address for this one, even on the internal URL.
+            end_session = internal + end_session.removeprefix(issuer)
         return ProviderMetadata(
-            authorization_endpoint=authorization, token_endpoint=token, jwks_uri=jwks
+            authorization_endpoint=authorization,
+            token_endpoint=token,
+            jwks_uri=jwks,
+            end_session_endpoint=end_session,
         )
 
     async def _token_request(self, form: Mapping[str, str]) -> httpx2.Response:
         metadata = await self.metadata()
+        return await self._post(metadata.token_endpoint, form)
+
+    async def _post(self, url: str, form: Mapping[str, str]) -> httpx2.Response:
+        """Post a form, authenticated as this client."""
         # client_secret_basic: the secret goes in a header, never in the body (RFC 6749, 2.3.1,
         # which also has both values form-encoded first).
         auth = httpx2.BasicAuth(
             quote(self._settings.client_id, safe=""),
             quote(self._settings.client_secret.get_secret_value(), safe=""),
         )
-        return await self._request("POST", metadata.token_endpoint, data=dict(form), auth=auth)
+        return await self._request("POST", url, data=dict(form), auth=auth)
 
     async def _get_json(self, url: str) -> dict[str, Any]:
         response = await self._request("GET", url)

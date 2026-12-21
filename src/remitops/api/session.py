@@ -23,10 +23,25 @@ from remitops.identity.cookie import set_session_cookie
 from remitops.identity.csrf import CSRF_HEADER, FETCH_SITE_HEADER, CsrfError, check_csrf
 from remitops.identity.principal import Principal
 from remitops.identity.refresh import IdentityUnavailableError
+from remitops.identity.session import Session
 
 RETRY_AFTER_SECONDS = 5
 
 log = structlog.get_logger(__name__)
+
+
+def refuse_forged_change(request: Request, session: Session) -> None:
+    """Answer 403 unless the request only reads or proves that it comes from our own page."""
+    try:
+        check_csrf(
+            request.method,
+            sent=request.headers.get(CSRF_HEADER),
+            expected=session.csrf_token,
+            fetch_site=request.headers.get(FETCH_SITE_HEADER),
+        )
+    except CsrfError as error:
+        log.warning("change refused", subject=session.subject, reason=error.reason)
+        raise HTTPException(403, "Request refused") from None
 
 
 async def signed_in(request: Request) -> Principal:
@@ -43,16 +58,7 @@ async def signed_in(request: Request) -> Principal:
         raise HTTPException(401, "Not signed in")
     if session.session_id != sent:
         request.state.new_session_id = session.session_id
-    try:
-        check_csrf(
-            request.method,
-            sent=request.headers.get(CSRF_HEADER),
-            expected=session.csrf_token,
-            fetch_site=request.headers.get(FETCH_SITE_HEADER),
-        )
-    except CsrfError as error:
-        log.warning("change refused", subject=session.subject, reason=error.reason)
-        raise HTTPException(403, "Request refused") from None
+    refuse_forged_change(request, session)
     request.state.csrf_token = session.csrf_token
     return Principal(
         subject=session.subject,
