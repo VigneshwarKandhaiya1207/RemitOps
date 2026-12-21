@@ -184,7 +184,9 @@ invariants:                   # also hard-coded; listed here for readers
   admin_never_operates: true
 ```
 
-`scope` is required, because leaving it out must not mean "every service". An agent has no `approve` and at most `low` in `autonomy`; a file that says otherwise does not load. The file is validated against a Pydantic schema at load; unknown names, missing parts and duplicate YAML entries refuse the whole file. Every load writes a `policy_versions` row (version, SHA-256, content). A version string that already exists with a different hash fails to load.
+`scope` is required, because leaving it out must not mean "every service". An agent has no `approve` and at most `low` in `autonomy`; a file that says otherwise does not load. The file is validated against a Pydantic schema at load; unknown names, missing parts and duplicate YAML entries refuse the whole file. The API loads the file when it starts and does not start if it is invalid.
+
+**Version history.** The setup job, not the API, records each version in `policy_versions` (version, fingerprint, content) before the new API starts. A version that was already used for other rules stops the deployment. The fingerprint is a SHA-256 of the rules in a fixed form, so comments, line endings and order do not matter; the database checks it against the content. The application's role can only read the table. The policy is part of the image, so what was recorded is what runs. Changing a rule is a reviewed change to the file, with a new version; the UI only shows the policy.
 
 ### 5.2 Decision functions
 

@@ -27,6 +27,7 @@ from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
 from remitops.core.telemetry import build_tracer_provider, drop_query_string
+from remitops.harness.policy_file import load_policy
 
 
 def create_app(
@@ -47,6 +48,8 @@ def create_app(
         # Fail now, naming the variable, rather than at the first login.
         settings.require_session()
         settings.require_oidc()
+    # An invalid policy stops the start: not running is safer than running with other rules.
+    policy = load_policy(settings.policy_path)
     configure_logging(settings.log_level)
     owns_provider = tracer_provider is None
     provider = tracer_provider or build_tracer_provider(settings.telemetry, env=settings.env)
@@ -83,6 +86,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.auth = auth
+    app.state.policy = policy
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(logout_router)

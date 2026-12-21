@@ -4,6 +4,7 @@ import base64
 import binascii
 from collections.abc import Iterator
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -170,6 +171,8 @@ class Settings(BaseSettings):
 
     env: Literal["local", "ci", "demo"] = "local"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    # Relative to the working directory. The image has its own copy; no deployment overrides it.
+    policy_path: Path = Path("policy/policy.yaml")
     db: DatabaseSettings
     redis: RedisSettings
     graph: GraphSettings
