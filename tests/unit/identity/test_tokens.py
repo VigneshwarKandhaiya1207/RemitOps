@@ -202,6 +202,39 @@ def test_errors_do_not_say_which_check_failed(validator: TokenValidator) -> None
     assert raised.value.reason  # kept for the logs, never sent to the browser
 
 
+# --- ID token from a refresh ------------------------------------------------------------------
+
+
+def test_a_refreshed_id_token_needs_no_nonce(validator: TokenValidator) -> None:
+    # There is no login to tie it to (OpenID Connect Core, 12.2): the user must match instead.
+    token = sign(id_claims(nonce=None))
+
+    claims = validator.refreshed_id_token(token, KEYS, subject="user-1")
+
+    assert claims["sub"] == "user-1"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sub": "user-2"},
+        {"iss": "https://evil.example/realms/remitops"},
+        {"aud": "another-client"},
+        {"azp": "another-client"},
+        {"exp": int(time.time()) - 120},
+        {"typ": "Bearer"},
+    ],
+    ids=["another-user", "wrong-issuer", "wrong-audience", "wrong-azp", "expired", "access-token"],
+)
+def test_every_other_check_still_applies_to_a_refreshed_id_token(
+    validator: TokenValidator, changes: dict[str, Any]
+) -> None:
+    token = sign(id_claims(nonce=None, **changes))
+
+    with pytest.raises(TokenError):
+        validator.refreshed_id_token(token, KEYS, subject="user-1")
+
+
 # --- Access token ----------------------------------------------------------------------------
 
 

@@ -14,9 +14,13 @@ from redis.asyncio import Redis
 
 from remitops.identity.crypto import TokenCipher
 from remitops.identity.session import (
+    HANDOVER_SECONDS,
+    LOCK_SECONDS,
     Session,
     SessionStore,
     Tokens,
+    handover_key,
+    lock_key,
     session_key,
     subject_key,
 )
@@ -254,3 +258,187 @@ async def test_all_sessions_of_a_subject_can_be_ended_at_once(
         assert await store.load(session.session_id) is None
     assert await redis_client.exists(subject_key("user-1")) == 0
     assert await store.load(other.session_id) is not None
+
+
+# --- Moving to a new session ID (after a token refresh) --------------------------------------
+
+NEW_TOKENS = Tokens(
+    access_token="access-token-DDD",
+    refresh_token="refresh-token-EEE",
+    id_token="id-token-FFF",
+    expires_at=START + 600,
+)
+
+
+async def rotate(store: SessionStore, session: Session) -> Session | None:
+    return await store.rotate(
+        session, roles=frozenset({"viewer"}), teams=frozenset({"storefront"}), tokens=NEW_TOKENS
+    )
+
+
+async def test_rotation_gives_a_new_id_with_the_new_tokens_and_roles(store: SessionStore) -> None:
+    old = await create(store)
+
+    new = await rotate(store, old)
+
+    assert new is not None
+    assert SESSION_ID.match(new.session_id)
+    assert new.session_id != old.session_id
+    assert new.roles == frozenset({"viewer"})
+    assert new.teams == frozenset({"storefront"})
+    assert new.tokens == NEW_TOKENS
+    assert await store.load(new.session_id) == new
+
+
+async def test_rotation_keeps_the_csrf_token_and_the_8_hour_limit(
+    store: SessionStore, redis_client: Redis, clock: Clock
+) -> None:
+    old = await create(store)
+    clock.now += ABSOLUTE - 100  # 100 seconds of the 8 hours left
+
+    new = await rotate(store, old)
+
+    assert new is not None
+    assert new.csrf_token == old.csrf_token  # pages already open keep working
+    assert new.created_at == old.created_at
+    assert new.absolute_expiry == old.absolute_expiry
+    assert await redis_client.ttl(session_key(new.session_id)) <= 100
+
+
+async def test_rotation_leaves_only_the_new_record(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    old = await create(store)
+
+    new = await rotate(store, old)
+
+    assert new is not None
+    assert await redis_client.exists(session_key(old.session_id)) == 0
+    assert await redis_client.smembers(subject_key("user-1")) == {new.session_id.encode()}
+    fields = await redis_client.hgetall(session_key(new.session_id))
+    assert NEW_TOKENS.refresh_token.encode() not in b"".join(fields.values())
+
+
+async def test_the_old_id_leads_to_the_new_session_for_a_short_time(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    # Requests sent before the browser received the new cookie still carry the old ID.
+    old = await create(store)
+    new = await rotate(store, old)
+
+    assert await store.load(old.session_id) == new
+    ttl = await redis_client.ttl(handover_key(old.session_id))
+    assert HANDOVER_SECONDS - 2 <= ttl <= HANDOVER_SECONDS == 30
+
+
+async def test_the_old_id_is_worthless_after_the_handover(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    old = await create(store)
+    new = await rotate(store, old)
+    await redis_client.pexpire(handover_key(old.session_id), 1)  # instead of waiting 30 seconds
+    await asyncio.sleep(0.05)
+
+    assert new is not None
+    assert await store.load(old.session_id) is None
+    assert await store.load(new.session_id) == new
+
+
+async def test_a_session_that_has_ended_cannot_be_rotated(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    # The user signed out while the refresh was waiting for Keycloak.
+    old = await create(store)
+    await store.delete(old.session_id)
+
+    assert await rotate(store, old) is None
+    assert await redis_client.dbsize() == 0
+
+
+async def test_a_request_during_a_rotation_is_never_signed_out(store: SessionStore) -> None:
+    for _ in range(50):
+        old = await create(store)
+
+        loaded = await asyncio.gather(
+            store.load(old.session_id),
+            rotate(store, old),
+            store.load(old.session_id),
+            store.load(old.session_id),
+        )
+
+        assert None not in loaded
+
+
+async def test_signing_out_with_the_old_id_ends_the_new_session(store: SessionStore) -> None:
+    old = await create(store)
+    new = await rotate(store, old)
+    assert new is not None
+
+    await store.delete(old.session_id)
+
+    assert await store.load(new.session_id) is None
+    assert await store.load(old.session_id) is None
+
+
+async def test_no_session_survives_being_rotated_while_all_are_ended(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    for _ in range(50):
+        sessions = [await create(store) for _ in range(3)]
+
+        await asyncio.gather(
+            rotate(store, sessions[0]),
+            store.delete_all_for_subject("user-1"),
+            rotate(store, sessions[1]),
+            rotate(store, sessions[2]),
+        )
+
+        assert await redis_client.exists(subject_key("user-1")) == 0
+        for session in sessions:
+            assert await store.load(session.session_id) is None
+
+
+# --- The refresh lock ------------------------------------------------------------------------
+
+
+async def test_only_one_request_gets_the_refresh_lock(store: SessionStore) -> None:
+    session = await create(store)
+
+    owners = await asyncio.gather(*(store.lock(session.session_id) for _ in range(10)))
+
+    assert len([owner for owner in owners if owner is not None]) == 1
+
+
+async def test_a_released_lock_can_be_taken_again(store: SessionStore) -> None:
+    session = await create(store)
+    owner = await store.lock(session.session_id)
+    assert owner is not None
+
+    await store.unlock(session.session_id, owner)
+
+    assert await store.lock(session.session_id) is not None
+
+
+async def test_a_lock_expires_if_its_owner_never_releases_it(
+    store: SessionStore, redis_client: Redis
+) -> None:
+    # The process holding it crashed: the session must not be stuck.
+    session = await create(store)
+    await store.lock(session.session_id)
+
+    ttl = await redis_client.ttl(lock_key(session.session_id))
+
+    assert LOCK_SECONDS - 2 <= ttl <= LOCK_SECONDS == 10
+
+
+async def test_only_its_owner_can_release_a_lock(store: SessionStore, redis_client: Redis) -> None:
+    # A slow request whose lock expired must not release the lock of the request after it.
+    session = await create(store)
+    slow = await store.lock(session.session_id)
+    assert slow is not None
+    await redis_client.delete(lock_key(session.session_id))  # it expired
+    assert await store.lock(session.session_id) is not None
+
+    await store.unlock(session.session_id, slow)
+
+    assert await store.lock(session.session_id) is None  # still held

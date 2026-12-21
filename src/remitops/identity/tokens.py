@@ -1,4 +1,4 @@
-"""Validation of the tokens a login receives from Keycloak, and the user they describe.
+"""Validation of the tokens Keycloak issues at a login or a refresh, and the user they describe.
 
 Every check is its own line, so each can be read, tested and reasoned about on its own:
 
@@ -10,7 +10,8 @@ Every check is its own line, so each can be read, tested and reasoned about on i
     time        exp, iat required; not expired, not issued in the future
     type        Keycloak's typ claim: an access token cannot pass as an ID token, or back
     azp         names this client
-    nonce       the ID token belongs to the login this browser started
+    nonce       at a login: the ID token belongs to the login this browser started
+    subject     at a refresh, which has no nonce: still the user the session belongs to
 
 Errors never say which check failed; the reason is kept on the exception for the logs.
 """
@@ -59,12 +60,27 @@ class TokenValidator:
         self._leeway = leeway_seconds
 
     def id_token(self, token: str, keys: Mapping[str, jwt.PyJWK], *, nonce: str) -> dict[str, Any]:
-        claims = self._decode(token, keys, audience=self._client_id, typ="ID")
+        """The claims of a login's ID token."""
+        claims = self._id_claims(token, keys)
         received = claims.get("nonce")
         if not isinstance(received, str) or not hmac.compare_digest(
             received.encode(), nonce.encode()
         ):
             raise TokenError("nonce does not match this login")
+        return claims
+
+    def refreshed_id_token(
+        self, token: str, keys: Mapping[str, jwt.PyJWK], *, subject: str
+    ) -> dict[str, Any]:
+        """The claims of a refresh's ID token: no nonce, but the same user (OIDC Core 12.2)."""
+        claims = self._id_claims(token, keys)
+        if claims["sub"] != subject:
+            raise TokenError("refreshed ID token is for another user")
+        return claims
+
+    def _id_claims(self, token: str, keys: Mapping[str, jwt.PyJWK]) -> dict[str, Any]:
+        """Every ID token check except the one that differs between a login and a refresh."""
+        claims = self._decode(token, keys, audience=self._client_id, typ="ID")
         azp = claims.get("azp")
         audiences = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
         if len(audiences) > 1 and azp is None:

@@ -1,8 +1,9 @@
-"""The BFF's OpenID Connect client: discovery, signing keys, the code exchange, verification.
+"""The BFF's OpenID Connect client: discovery, signing keys, code exchange, refresh, verification.
 
 Trust starts from one configured value, the issuer. Everything Keycloak's discovery document
 says is checked against it before use: the browser is sent only to the issuer, and the client
-secret and authorization codes go only to the issuer or the configured internal URL.
+secret, authorization codes and refresh tokens go only to the issuer or the configured internal
+URL.
 """
 
 import asyncio
@@ -35,6 +36,14 @@ class OidcError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__("identity provider request failed")
         self.reason = reason
+
+
+class RefreshRefusedError(OidcError):
+    """Keycloak no longer accepts this refresh token: the user has to sign in again.
+
+    Only for the OAuth error invalid_grant. An outage or a mistake in our own configuration is a
+    plain OidcError, so that neither signs users out.
+    """
 
 
 @dataclass(frozen=True)
@@ -87,26 +96,28 @@ class OidcClient:
 
     async def exchange_code(self, code: str, verifier: str) -> Tokens:
         """Exchange an authorization code for tokens. The tokens are not verified yet."""
-        metadata = await self.metadata()
-        # client_secret_basic: the secret goes in a header, never in the body (RFC 6749, 2.3.1,
-        # which also has both values form-encoded first).
-        auth = httpx2.BasicAuth(
-            quote(self._settings.client_id, safe=""),
-            quote(self._settings.client_secret.get_secret_value(), safe=""),
-        )
-        response = await self._request(
-            "POST",
-            metadata.token_endpoint,
-            data={
+        response = await self._token_request(
+            {
                 "grant_type": "authorization_code",
                 "code": code,
                 "redirect_uri": self._settings.redirect_uri,
                 "code_verifier": verifier,
-            },
-            auth=auth,
+            }
         )
         if response.status_code != 200:
-            raise OidcError(f"code exchange failed: {_error_code(response)}")
+            raise OidcError(f"code exchange failed: {_status_and_error(response)}")
+        return _tokens(_json_object(response))
+
+    async def refresh(self, refresh_token: str) -> Tokens:
+        """Exchange a refresh token, which works once, for new tokens. Not verified yet."""
+        response = await self._token_request(
+            {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        )
+        if response.status_code != 200:
+            reason = f"refresh failed: {_status_and_error(response)}"
+            if response.status_code == 400 and _oauth_error(response) == "invalid_grant":
+                raise RefreshRefusedError(reason)
+            raise OidcError(reason)
         return _tokens(_json_object(response))
 
     async def keys(self, *, refresh: bool = False) -> Mapping[str, jwt.PyJWK]:
@@ -126,16 +137,29 @@ class OidcClient:
 
     async def verify(self, tokens: Tokens, *, nonce: str) -> SignedInUser:
         """Verify a login's ID and access tokens and return the user they describe."""
+        return await self._verify(
+            tokens, lambda keys: self._validator.id_token(tokens.id_token, keys, nonce=nonce)
+        )
+
+    async def verify_refreshed(self, tokens: Tokens, *, subject: str) -> SignedInUser:
+        """Verify a refresh's tokens: the same user, with the roles and teams of now."""
+        return await self._verify(
+            tokens,
+            lambda keys: self._validator.refreshed_id_token(tokens.id_token, keys, subject=subject),
+        )
+
+    async def _verify(
+        self, tokens: Tokens, id_claims: Callable[[Mapping[str, jwt.PyJWK]], dict[str, Any]]
+    ) -> SignedInUser:
+        def check(keys: Mapping[str, jwt.PyJWK]) -> SignedInUser:
+            access_claims = self._validator.access_token(tokens.access_token, keys)
+            return self._validator.signed_in_user(id_claims(keys), access_claims)
+
         try:
-            return self._check(tokens, await self.keys(), nonce)
+            return check(await self.keys())
         except UnknownKeyError:
             # The realm may have rotated its signing key since we last asked: ask once more.
-            return self._check(tokens, await self.keys(refresh=True), nonce)
-
-    def _check(self, tokens: Tokens, keys: Mapping[str, jwt.PyJWK], nonce: str) -> SignedInUser:
-        id_claims = self._validator.id_token(tokens.id_token, keys, nonce=nonce)
-        access_claims = self._validator.access_token(tokens.access_token, keys)
-        return self._validator.signed_in_user(id_claims, access_claims)
+            return check(await self.keys(refresh=True))
 
     def _trusted(self, document: Mapping[str, Any]) -> ProviderMetadata:
         issuer = self._settings.issuer
@@ -156,6 +180,16 @@ class OidcClient:
         return ProviderMetadata(
             authorization_endpoint=authorization, token_endpoint=token, jwks_uri=jwks
         )
+
+    async def _token_request(self, form: Mapping[str, str]) -> httpx2.Response:
+        metadata = await self.metadata()
+        # client_secret_basic: the secret goes in a header, never in the body (RFC 6749, 2.3.1,
+        # which also has both values form-encoded first).
+        auth = httpx2.BasicAuth(
+            quote(self._settings.client_id, safe=""),
+            quote(self._settings.client_secret.get_secret_value(), safe=""),
+        )
+        return await self._request("POST", metadata.token_endpoint, data=dict(form), auth=auth)
 
     async def _get_json(self, url: str) -> dict[str, Any]:
         response = await self._request("GET", url)
@@ -186,15 +220,18 @@ def _json_object(response: httpx2.Response) -> dict[str, Any]:
     return body
 
 
-def _error_code(response: httpx2.Response) -> str:
-    """Status and OAuth error code only: error descriptions can quote what was sent."""
+def _oauth_error(response: httpx2.Response) -> str | None:
     try:
         error = _json_object(response).get("error")
     except OidcError:
-        error = None
-    if not isinstance(error, str):
-        return str(response.status_code)
-    return f"{response.status_code} {error!r}"
+        return None
+    return error if isinstance(error, str) else None
+
+
+def _status_and_error(response: httpx2.Response) -> str:
+    """For the logs. Never the error's description, which can quote what was sent."""
+    error = _oauth_error(response)
+    return f"{response.status_code} {error!r}" if error else str(response.status_code)
 
 
 def _tokens(body: Mapping[str, Any]) -> Tokens:

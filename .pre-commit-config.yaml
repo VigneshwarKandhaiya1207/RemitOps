@@ -41,11 +41,13 @@ repos:
         entry: uv run ruff check --fix
         language: system
         types_or: [python, pyi]
+        require_serial: true  # parallel copies would fight over Ruff's cache files
       - id: ruff-format
         name: ruff format
         entry: uv run ruff format
         language: system
         types_or: [python, pyi]
+        require_serial: true  # parallel copies would fight over Ruff's cache files
       - id: mypy
         name: mypy (strict)
         entry: uv run mypy src
