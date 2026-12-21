@@ -33,6 +33,7 @@ dev = [
   "import-linter>=2.1",
   "pre-commit>=4.0",
   "types-pyyaml>=6.0.12.20261220",
+  "hypothesis>=6.177.1",
 ]
 
 [build-system]

@@ -96,8 +96,8 @@ All reads are further limited by team and service scope, and by document classif
 
 These rules hold regardless of policy content. Each one has unit tests and is enforced in CI.
 
-- **INV-1** The proposer of an action can never approve it (enforced in code *and* by a database trigger).
-- **INV-2** Admin manages, never operates.
+- **INV-1** The proposer of an action can never approve it; when an agent proposes, the proposer is the person it works for (enforced in code *and* by a database trigger).
+- **INV-2** Admin manages, never operates, also when the same person has another role.
 - **INV-3** Low-risk actions auto-run only if both the policy and the environment's autonomy ceiling allow it.
 - **INV-4** Permissions are re-read from the identity provider on every token refresh.
 - **INV-5** When Keycloak ends a session, the RemitOps session that came from it ends immediately. Revoking a user means disabling the account and ending its Keycloak sessions; a user who is only disabled loses access at the next token refresh, within 5 minutes.

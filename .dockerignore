@@ -13,6 +13,7 @@
 .mypy_cache
 .ruff_cache
 .pytest_cache
+.hypothesis
 .import_linter_cache
 
 # Not needed at runtime.
