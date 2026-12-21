@@ -48,6 +48,7 @@ def discovery(**changes: str) -> dict[str, str]:
         "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
         "token_endpoint": f"{ISSUER}/protocol/openid-connect/token",
         "jwks_uri": f"{ISSUER}/protocol/openid-connect/certs",
+        "end_session_endpoint": f"{ISSUER}/protocol/openid-connect/logout",
     } | changes
 
 
@@ -84,6 +85,7 @@ class Keycloak:
                 "expires_in": 300,
             },
         )
+        self.logout_reply = httpx2.Response(204)
         self.requests: list[httpx2.Request] = []
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
@@ -95,6 +97,8 @@ class Keycloak:
             return httpx2.Response(200, json={"keys": self.jwks})
         if path.endswith("/token"):
             return self.token_reply
+        if path.endswith("/logout"):
+            return self.logout_reply
         return httpx2.Response(404)
 
     def count(self, suffix: str) -> int:
@@ -166,6 +170,7 @@ async def test_discovery_goes_to_the_internal_url_when_set() -> None:
         {"authorization_endpoint": f"{INTERNAL}/protocol/openid-connect/auth"},
         {"token_endpoint": "https://evil.example/token"},
         {"jwks_uri": "http://evil.example/certs"},
+        {"end_session_endpoint": "https://evil.example/logout"},
     ],
     ids=[
         "wrong-issuer",
@@ -174,6 +179,7 @@ async def test_discovery_goes_to_the_internal_url_when_set() -> None:
         "internal-login-page",
         "foreign-token-endpoint",
         "foreign-keys",
+        "foreign-logout",
     ],
 )
 async def test_untrustworthy_discovery_is_refused(changes: dict[str, str]) -> None:
@@ -508,3 +514,67 @@ async def test_a_refresh_signed_with_a_rotated_key_is_verified() -> None:
     user = await oidc.verify_refreshed(refreshed_tokens(NEW_KEY, "new"), subject="user-1")
 
     assert user.subject == "user-1"
+
+
+# --- Ending the Keycloak session -------------------------------------------------------------
+
+
+async def test_signing_out_sends_the_refresh_token_and_the_client_secret() -> None:
+    keycloak = Keycloak()
+
+    await client(keycloak).end_session("the-refresh-token")
+
+    request = keycloak.requests[-1]
+    assert request.method == "POST"
+    assert str(request.url) == f"{ISSUER}/protocol/openid-connect/logout"  # nothing in the URL
+    assert parse_qs(request.content.decode()) == {"refresh_token": ["the-refresh-token"]}
+    assert request.headers["authorization"].startswith("Basic ")
+
+
+async def test_signing_out_uses_the_internal_url_when_set() -> None:
+    # Keycloak always publishes the browser's address for this endpoint, even when it is asked on
+    # the internal one. The API's container cannot reach that address.
+    keycloak = Keycloak()
+
+    await client(keycloak, internal_url=INTERNAL).end_session("the-refresh-token")
+
+    assert str(keycloak.requests[-1].url) == f"{INTERNAL}/protocol/openid-connect/logout"
+
+
+async def test_a_session_that_is_already_over_counts_as_signed_out() -> None:
+    keycloak = Keycloak()
+    keycloak.logout_reply = httpx2.Response(400, json={"error": "invalid_grant"})
+
+    await client(keycloak).end_session("the-refresh-token")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx2.Response(401, json={"error": "invalid_client"}),
+        httpx2.Response(400, json={"error": "invalid_request"}),
+        httpx2.Response(503),
+    ],
+    ids=["wrong-client-secret", "invalid-request", "unavailable"],
+)
+async def test_a_failed_sign_out_is_reported(reply: httpx2.Response) -> None:
+    keycloak = Keycloak()
+    keycloak.logout_reply = reply
+
+    with pytest.raises(OidcError) as raised:
+        await client(keycloak).end_session("the-refresh-token")
+
+    assert "sign-out failed" in raised.value.reason
+    assert "the-refresh-token" not in raised.value.reason
+
+
+async def test_a_timeout_while_signing_out_is_reported() -> None:
+    keycloak = Keycloak()
+
+    def hang_on_logout(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/logout"):
+            raise httpx2.ReadTimeout("timed out", request=request)
+        return keycloak(request)
+
+    with pytest.raises(OidcError):
+        await client(hang_on_logout).end_session("the-refresh-token")

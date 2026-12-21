@@ -30,8 +30,9 @@ class Browser:
     def get(self, url: str, **headers: str) -> httpx2.Response:
         return self._keep(self._http.get(url, headers=headers))
 
-    def post(self, url: str, form: Mapping[str, str]) -> httpx2.Response:
-        return self._keep(self._http.post(url, data=dict(form)))
+    def post(self, url: str, form: Mapping[str, str], **headers: str) -> httpx2.Response:
+        sent = {name.replace("_", "-"): value for name, value in headers.items()}
+        return self._keep(self._http.post(url, data=dict(form), headers=sent))
 
     def cookie(self, name: str) -> str | None:
         return self._http.cookies.get(name)
