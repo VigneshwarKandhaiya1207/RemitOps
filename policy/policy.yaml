@@ -1,0 +1,80 @@
+# What each role and agent may do in RemitOps.
+#
+# Read by code, never by a model. What is not written here is not granted. The file is checked
+# before it is used (src/remitops/harness/policy.py), and every permission is pinned by
+# tests/unit/harness/test_policy_yaml.py, so a change here needs a change there.
+#
+# Changing any rule needs a new version: the date, then a counter for that day.
+version: "2026-12-21.1"
+
+# A person with several roles has the permissions of all of them. Reading is limited further, to
+# the person's teams, by the database.
+roles:
+  viewer:
+    capabilities: [incident.read, runbook.read, chat.use]
+
+  responder:
+    capabilities: [incident.read, runbook.read, chat.use, telemetry.read]
+    propose: { max_risk: medium, scope: any_service }
+
+  service_owner:
+    capabilities: [incident.read, runbook.read, chat.use, telemetry.read]
+    propose: { max_risk: high, scope: owned_services }
+    approve: { risks: [low, medium], scope: owned_services }
+
+  change_approver:
+    capabilities: [incident.read, runbook.read, chat.use, telemetry.read]
+    approve: { risks: [low, medium, high], scope: any_service }
+
+  auditor:
+    capabilities: [incident.read, runbook.read, chat.use, telemetry.read, audit.read]
+
+  # Manages, never operates.
+  admin:
+    capabilities: [audit.read, admin.users, admin.policy]
+
+# The most an agent may do, whoever it works for. It gets only what both the person and the agent
+# may do. An agent can never approve.
+agents:
+  chat:
+    capabilities: [incident.read, runbook.read, telemetry.read]
+
+  workflow:
+    capabilities: [incident.read, runbook.read, telemetry.read]
+    propose: { max_risk: high }
+
+# What each tool requires. A tool the person may not use is never shown to the model.
+tools:
+  search_runbooks: { requires: runbook.read }
+  get_incident: { requires: incident.read }
+  query_metrics: { requires: telemetry.read }
+  search_logs: { requires: telemetry.read }
+  get_topology: { requires: telemetry.read }
+  list_recent_changes: { requires: telemetry.read }
+  propose_action: { requires: propose }
+
+# The only actions that exist, how risky each one is, and the limits of its parameters.
+actions:
+  restart_service:
+    risk: low
+    params:
+      replicas_affected: { max: 1 }
+
+  scale_service:
+    risk: medium
+    params:
+      delta: { min: -2, max: 3 }
+
+  toggle_feature_flag: { risk: medium }
+  rollback_deployment: { risk: high }
+
+# The highest risk that may run without a person's approval, per environment: none or low.
+autonomy:
+  dev: low
+  staging: low
+  prod: none
+
+# Enforced in code whatever is written here. Listed for readers; anything but true is refused.
+invariants:
+  separation_of_duties: true
+  admin_never_operates: true

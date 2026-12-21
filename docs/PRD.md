@@ -75,14 +75,14 @@ All roles are generic and issued by the identity provider (Keycloak). A user can
 
 ### 4.1 Capability matrix
 
-The source of truth is the version-controlled `policy.yaml`. This table is its initial content.
+The source of truth is the version-controlled `policy.yaml`. This table is its initial content. Roles add up: a service owner who also handles incidents on other services has the `responder` role as well.
 
 | Capability | viewer | responder | service_owner | change_approver | auditor | admin |
 |---|---|---|---|---|---|---|
 | Read incidents, runbooks | Y | Y | Y | Y | Y | - |
 | Read metrics, logs, topology, changes | - | Y | Y | Y | Y | - |
 | Chat with incidents | Y | Y | Y | Y | Y | - |
-| Propose low / medium actions | - | Y | Y | - | - | - |
+| Propose low / medium actions | - | Y | own svc | - | - | - |
 | Propose high actions | - | - | own svc | - | - | - |
 | Approve low (where the autonomy ceiling requires it) | - | - | own svc | Y | - | - |
 | Approve medium | - | - | own svc | Y | - | - |
