@@ -20,7 +20,7 @@ from pydantic import SecretStr
 
 from remitops.core.settings import OidcSettings
 from remitops.identity.login import LoginState
-from remitops.identity.oidc import OidcClient, OidcError
+from remitops.identity.oidc import OidcClient, OidcError, RefreshRefusedError
 from remitops.identity.session import Tokens
 from remitops.identity.tokens import TokenError
 
@@ -389,3 +389,122 @@ async def test_keycloak_error_codes_are_kept_for_the_logs() -> None:
         await client(keycloak).exchange_code("the-code", "v" * 43)
 
     assert "invalid_grant" in raised.value.reason
+
+
+# --- Refreshing ------------------------------------------------------------------------------
+
+
+def refreshed_tokens(key: rsa.RSAPrivateKey = OLD_KEY, kid: str = "old", **changes: Any) -> Tokens:
+    """What Keycloak answers to a refresh: an ID token without a nonce, and the roles of now."""
+    subject = changes.get("subject", "user-1")
+    return Tokens(
+        access_token=signed(
+            key,
+            kid,
+            sub=changes.get("access_subject", subject),
+            aud="account",
+            typ="Bearer",
+            realm_access={"roles": ["viewer"]},
+            teams=["payments"],
+        ),
+        refresh_token="next-refresh",
+        id_token=signed(key, kid, sub=subject, aud=CLIENT, typ="ID"),
+        expires_at=int(time.time()) + 300,
+    )
+
+
+async def test_a_refresh_sends_the_refresh_token_and_the_client_secret() -> None:
+    keycloak = Keycloak()
+
+    tokens = await client(keycloak).refresh("the-refresh-token")
+
+    request = keycloak.requests[-1]
+    assert parse_qs(request.content.decode()) == {
+        "grant_type": ["refresh_token"],
+        "refresh_token": ["the-refresh-token"],
+    }
+    assert request.headers["authorization"].startswith("Basic ")
+    # Refresh tokens rotate: the answer's token replaces the one just used.
+    assert (tokens.access_token, tokens.refresh_token, tokens.id_token) == ("a", "r", "i")
+
+
+async def test_a_refused_refresh_token_is_reported_as_the_end_of_the_session() -> None:
+    # Keycloak answers this for a disabled user, an ended session, or a token already used.
+    keycloak = Keycloak()
+    keycloak.token_reply = httpx2.Response(400, json={"error": "invalid_grant"})
+
+    with pytest.raises(RefreshRefusedError) as raised:
+        await client(keycloak).refresh("the-refresh-token")
+
+    assert "invalid_grant" in raised.value.reason
+    assert "the-refresh-token" not in raised.value.reason
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx2.Response(401, json={"error": "invalid_client"}),
+        httpx2.Response(400, json={"error": "invalid_request"}),
+        httpx2.Response(400, text="<html>a proxy's error page</html>"),
+        httpx2.Response(503),
+        httpx2.Response(200, json={"access_token": "a", "token_type": "Bearer"}),
+    ],
+    ids=["wrong-client-secret", "invalid-request", "not-json", "unavailable", "missing-tokens"],
+)
+async def test_other_failures_do_not_say_the_session_is_over(reply: httpx2.Response) -> None:
+    # Our own misconfiguration or an outage must not sign every user out.
+    keycloak = Keycloak()
+    keycloak.token_reply = reply
+
+    with pytest.raises(OidcError) as raised:
+        await client(keycloak).refresh("the-refresh-token")
+
+    assert not isinstance(raised.value, RefreshRefusedError)
+
+
+async def test_a_timeout_during_a_refresh_does_not_say_the_session_is_over() -> None:
+    keycloak = Keycloak()
+
+    def hang_on_tokens(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/token"):
+            raise httpx2.ReadTimeout("timed out", request=request)
+        return keycloak(request)
+
+    with pytest.raises(OidcError) as raised:
+        await client(hang_on_tokens).refresh("the-refresh-token")
+
+    assert not isinstance(raised.value, RefreshRefusedError)
+
+
+async def test_refreshed_tokens_carry_the_users_current_roles_and_teams() -> None:
+    user = await client(Keycloak()).verify_refreshed(refreshed_tokens(), subject="user-1")
+
+    assert user.subject == "user-1"
+    assert user.roles == frozenset({"viewer"})
+    assert user.teams == frozenset({"payments"})
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        refreshed_tokens(subject="user-2"),
+        refreshed_tokens(access_subject="user-2"),
+        refreshed_tokens(key=NEW_KEY),  # claims to be signed by the old key
+    ],
+    ids=["another-user", "another-users-access-token", "forged-signature"],
+)
+async def test_refreshed_tokens_that_cannot_be_trusted_are_refused(tokens: Tokens) -> None:
+    with pytest.raises(TokenError):
+        await client(Keycloak()).verify_refreshed(tokens, subject="user-1")
+
+
+async def test_a_refresh_signed_with_a_rotated_key_is_verified() -> None:
+    keycloak, clock = Keycloak(), Clock()
+    oidc = client(keycloak, clock)
+    await oidc.keys()  # cached: only the old key
+    clock.now += 120
+    keycloak.jwks = [jwk(NEW_KEY, "new")]
+
+    user = await oidc.verify_refreshed(refreshed_tokens(NEW_KEY, "new"), subject="user-1")
+
+    assert user.subject == "user-1"

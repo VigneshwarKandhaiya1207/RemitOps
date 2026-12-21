@@ -3,6 +3,11 @@
     sess:{session_id}     hash: subject, roles, teams, encrypted tokens, CSRF token, timestamps.
                           Its TTL is the idle timeout, never beyond the absolute expiry.
     sess:sub:{subject}    set: the subject's session IDs, so all of them can be ended at once.
+    sess:{id}:next        after a refresh: the session's new ID, kept for a short handover.
+    sess:{id}:refresh     the refresh lock: only its holder refreshes this session's tokens.
+
+A refresh moves the session to a new ID. Steps that must not be interrupted by another request
+are Lua scripts, which Redis runs one at a time.
 
 Tokens are encrypted with the session ID as context (see crypto.py), so stored tokens cannot be
 moved between sessions. Anything that fails to load cleanly is deleted rather than half-used.
@@ -13,7 +18,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from redis.asyncio import Redis
 from redis.typing import EncodableT, FieldT
@@ -22,6 +27,11 @@ from remitops.identity.crypto import DecryptionError, TokenCipher
 
 ID_BYTES = 32  # 256 bits; secrets.token_urlsafe(32) gives 43 base64url characters
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{43}")
+# How long an old ID still leads to its session after a refresh: requests already on their way
+# carry it, and a browser may have missed the answer with the new cookie.
+HANDOVER_SECONDS = 30
+# A crashed lock holder blocks refreshes for at most this long. A refresh must finish within it.
+LOCK_SECONDS = 10
 
 # Slides the idle timeout and records the visit, only if the session still exists: a session
 # that expires between reading and touching must not come back as a fragment without a TTL.
@@ -30,6 +40,38 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
     redis.call('HSET', KEYS[1], 'last_seen_at', ARGV[1])
     redis.call('EXPIRE', KEYS[1], ARGV[2])
     return 1
+end
+return 0
+"""
+
+# Replaces the old record with the new one, only if the old one still exists: a refresh that
+# finishes after a sign-out must not bring the session back.
+_ROTATE = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+end
+redis.call('HSET', KEYS[2], unpack(ARGV, 5))
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[3], ARGV[1])
+redis.call('SADD', KEYS[3], ARGV[2])
+redis.call('SET', KEYS[4], ARGV[2], 'EX', ARGV[4])
+return 1
+"""
+
+# Reads the index and deletes in one step, so a session being rotated cannot slip through.
+_END_ALL = """
+local ended = 0
+for _, session_id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+    ended = ended + redis.call('DEL', 'sess:' .. session_id)
+end
+redis.call('DEL', KEYS[1])
+return ended
+"""
+
+_UNLOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
 end
 return 0
 """
@@ -50,6 +92,14 @@ def session_key(session_id: str) -> str:
 
 def subject_key(subject: str) -> str:
     return f"sess:sub:{subject}"
+
+
+def handover_key(session_id: str) -> str:
+    return f"sess:{session_id}:next"
+
+
+def lock_key(session_id: str) -> str:
+    return f"sess:{session_id}:refresh"
 
 
 @dataclass(frozen=True)
@@ -98,6 +148,9 @@ class SessionStore:
         self._absolute = absolute_timeout_seconds
         self._clock = clock
         self._touch = redis.register_script(_TOUCH)
+        self._rotate = redis.register_script(_ROTATE)
+        self._end_all = redis.register_script(_END_ALL)
+        self._unlock = redis.register_script(_UNLOCK)
 
     async def create(
         self, *, subject: str, roles: frozenset[str], teams: frozenset[str], tokens: Tokens
@@ -114,27 +167,70 @@ class SessionStore:
             absolute_expiry=now + self._absolute,
         )
         sid = session.session_id
-        fields: dict[FieldT, EncodableT] = {
-            "subject": subject,
-            "roles": json.dumps(sorted(roles)),
-            "teams": json.dumps(sorted(teams)),
-            "tokens": self._cipher.encrypt(tokens.to_json(), context=sid.encode()),
-            "csrf_token": session.csrf_token,
-            "created_at": now,
-            "last_seen_at": now,
-            "absolute_expiry": session.absolute_expiry,
-        }
         async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.hset(session_key(sid), mapping=fields)
+            pipe.hset(session_key(sid), mapping=self._record(session, now))
             pipe.expire(session_key(sid), self._ttl(now, session.absolute_expiry))
             pipe.sadd(subject_key(subject), sid)
             await pipe.execute()
         return session
 
     async def load(self, session_id: str) -> Session | None:
-        """The live session with this ID, with its idle timeout restarted; else None."""
+        """The live session with this ID, with its idle timeout restarted; else None.
+
+        An ID replaced moments ago leads to the session under its new ID, so compare
+        ``session_id`` on the result with the ID that was asked for.
+        """
         if not SESSION_ID.fullmatch(session_id):
             return None  # never let a cookie's content shape a Redis key
+        current: str | None = session_id
+        while current:
+            session = await self._load_record(current)
+            if session is not None:
+                return session
+            current = await self._replacement(current)
+        return None
+
+    async def rotate(
+        self, session: Session, *, roles: frozenset[str], teams: frozenset[str], tokens: Tokens
+    ) -> Session | None:
+        """Move a session to a new ID with refreshed contents; None if it has ended meanwhile.
+
+        The absolute expiry stays: refreshing never makes a session last longer than 8 hours. The
+        CSRF token stays too, so pages that are already open keep working.
+        """
+        now = int(self._clock())
+        old_id, new_id = session.session_id, secrets.token_urlsafe(ID_BYTES)
+        rotated = replace(session, session_id=new_id, roles=roles, teams=teams, tokens=tokens)
+        args: list[EncodableT] = [
+            old_id,
+            new_id,
+            self._ttl(now, session.absolute_expiry),
+            HANDOVER_SECONDS,
+        ]
+        for name, value in self._record(rotated, now).items():
+            args += [name, value]
+        moved = await self._rotate(
+            keys=[
+                session_key(old_id),
+                session_key(new_id),
+                subject_key(session.subject),
+                handover_key(old_id),
+            ],
+            args=args,
+        )
+        return rotated if moved == 1 else None
+
+    async def lock(self, session_id: str) -> str | None:
+        """Take this session's refresh lock. Returns the owner to unlock with, or None if held."""
+        owner = secrets.token_urlsafe(16)
+        taken = await self._redis.set(lock_key(session_id), owner, nx=True, ex=LOCK_SECONDS)
+        return owner if taken else None
+
+    async def unlock(self, session_id: str, owner: str) -> None:
+        """Release the lock, unless it expired and now belongs to someone else."""
+        await self._unlock(keys=[lock_key(session_id)], args=[owner])
+
+    async def _load_record(self, session_id: str) -> Session | None:
         reply = await self._redis.hgetall(session_key(session_id))
         if not reply:
             return None
@@ -167,21 +263,39 @@ class SessionStore:
         return session if touched == 1 else None
 
     async def delete(self, session_id: str) -> None:
+        """End a session, also when it has just moved on to a new ID."""
         if not SESSION_ID.fullmatch(session_id):
             return
-        subject = await self._redis.hget(session_key(session_id), "subject")
-        await self._remove(session_id, _text(subject) if subject else "")
+        current: str | None = session_id
+        while current:
+            subject = await self._redis.hget(session_key(current), "subject")
+            await self._remove(current, _text(subject) if subject else "")
+            # Looked up only now: a refresh either finished before the removal, and its new ID is
+            # found here, or finds the record gone and gives up.
+            current = await self._replacement(current)
 
     async def delete_all_for_subject(self, subject: str) -> int:
         """End every session of a subject (back-channel logout). Returns how many were live."""
-        members = await self._redis.smembers(subject_key(subject))
-        keys = [session_key(_text(member)) for member in members]
-        async with self._redis.pipeline(transaction=True) as pipe:
-            if keys:
-                pipe.delete(*keys)
-            pipe.delete(subject_key(subject))
-            results = await pipe.execute()
-        return int(results[0]) if keys else 0
+        return int(await self._end_all(keys=[subject_key(subject)]))
+
+    async def _replacement(self, session_id: str) -> str | None:
+        """The ID this one was replaced by, during the handover."""
+        new_id = await self._redis.get(handover_key(session_id))
+        return _text(new_id) if new_id else None
+
+    def _record(self, session: Session, now: int) -> dict[FieldT, EncodableT]:
+        """What is stored for a session. Its tokens are encrypted for its ID, and only for it."""
+        context = session.session_id.encode()
+        return {
+            "subject": session.subject,
+            "roles": json.dumps(sorted(session.roles)),
+            "teams": json.dumps(sorted(session.teams)),
+            "tokens": self._cipher.encrypt(session.tokens.to_json(), context=context),
+            "csrf_token": session.csrf_token,
+            "created_at": session.created_at,
+            "last_seen_at": now,
+            "absolute_expiry": session.absolute_expiry,
+        }
 
     async def _remove(self, session_id: str, subject: str) -> None:
         async with self._redis.pipeline(transaction=True) as pipe:
