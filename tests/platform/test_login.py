@@ -131,3 +131,17 @@ def test_signing_in_again_replaces_the_session(app_url: str, redis: Redis) -> No
     assert second and second != first
     assert redis.exists(session_key(first)) == 0
     assert redis.exists(session_key(second)) == 1
+
+
+def test_the_api_knows_who_is_signed_in(app_url: str) -> None:
+    browser = Browser()
+    assert browser.get(f"{app_url}/api/v1/me").status_code == 401
+    browser.get(sign_in(browser, app_url, "sam.responder"))
+
+    response = browser.get(f"{app_url}/api/v1/me")
+
+    assert response.status_code == 200
+    user = response.json()
+    assert user.keys() == {"subject", "roles", "teams"}
+    assert (user["roles"], user["teams"]) == (["responder"], ["storefront"])
+    assert response.headers["cache-control"] == "no-store"

@@ -20,6 +20,8 @@ from remitops.api.auth import Auth
 from remitops.api.auth import router as auth_router
 from remitops.api.health import router as health_router
 from remitops.api.health import warm_up
+from remitops.api.session import SessionCookieMiddleware
+from remitops.api.v1 import router as v1_router
 from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
@@ -82,6 +84,8 @@ def create_app(
     app.state.auth = auth
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(v1_router)
+    app.add_middleware(SessionCookieMiddleware)
     # Liveness is polled every few seconds; tracing it would bury real traffic.
     FastAPIInstrumentor.instrument_app(
         app,

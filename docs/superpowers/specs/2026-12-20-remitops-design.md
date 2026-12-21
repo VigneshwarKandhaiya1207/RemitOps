@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     db: DatabaseSettings          # app_url (pooled), migrator_url (direct), pool sizes, statement timeout
     redis: RedisSettings          # core_url, cache_url
     oidc: OidcSettings            # issuer, client_id, client_secret: SecretStr, redirect_uri
-    session: SessionSettings      # idle_minutes=30, absolute_hours=8, refresh_skew_seconds=60
+    session: SessionSettings      # encryption key, idle timeout 30 min, absolute timeout 8 h
     models: ModelSettings         # small/strong/fallback: provider + model, timeouts, retries
     embeddings: EmbeddingSettings # provider, model, dimensions
     rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k, graph_expansion, reranker
@@ -99,7 +99,8 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 | `login:{state}` | hash | 5 min | PKCE verifier, nonce, return URL. Deleted on first read. |
 | `sess:{sid}` | hash | idle timeout, never beyond absolute expiry | Encrypted tokens, subject, roles, teams, CSRF token, created_at, last_seen_at, absolute_expiry |
 | `sess:sub:{subject}` | set | none | All live session IDs for the subject, used by back-channel logout |
-| `sess:{sid}:refresh` | string | 10 s | Refresh lock (`SET NX PX`), so two concurrent requests can't both use a single-use refresh token |
+| `sess:{sid}:refresh` | string | 10 s | Refresh lock (`SET NX EX`), so two concurrent requests can't both use a single-use refresh token. Holds a random owner value; only the owner can release it. |
+| `sess:{sid}:next` | string | 30 s | After a refresh: the session's new ID, for requests that still carry the old one |
 | `rl:{subject}:{bucket}` | hash | rolling | Token-bucket state, updated atomically by a Lua script |
 
 Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM through `cryptography`). The session ID is 256 bits from `secrets.token_urlsafe`.
@@ -107,10 +108,18 @@ Tokens are encrypted at rest in Redis with a key from the environment (AES-GCM t
 ### 4.3 Per-request flow
 
 1. Read the cookie, load `sess:{sid}`. If it's missing or past absolute expiry, return 401.
-2. If the access token expires in under `refresh_skew_seconds`, take the refresh lock and refresh. On success: store the new tokens, **rotate the session ID** (new key, new cookie, old key deleted), re-read roles and teams from the new token. If another request holds the lock, wait briefly and reload the session.
+2. If the access token expires in under 60 seconds, take the refresh lock, read the session again (another request may just have refreshed it) and refresh. On success: verify the new tokens, re-read roles and teams from them and **rotate the session ID** (new key, new cookie, old key deleted). If another request holds the lock, carry on with a token that is still valid, or wait for the new one if it has expired.
 3. For unsafe methods, compare `X-CSRF-Token` with the session's token in constant time.
-4. Build an immutable `Principal(subject, roles, teams, session_id)` and put it in request context.
+4. Build an immutable `Principal(subject, roles, teams, session_id)` and pass it to the route. It holds no tokens.
 5. Slide the idle TTL.
+
+**Handover.** Deleting the old session ID at once would sign out requests that were already on their way with it. For 30 seconds the old ID therefore leads to the new session, and any answer to it carries the new cookie again. Signing out with the old ID ends the new session as well. A middleware adds the cookie, so that it is also sent with a refused request.
+
+**When a refresh fails.** Only a refusal by Keycloak (`invalid_grant`) or tokens that fail verification end the session (401). If Keycloak cannot be reached, a token that is still valid keeps working; an expired one is not used and the answer is 503, with the session kept. A refresh gives up after 8 seconds, before its lock expires.
+
+**Atomic steps.** Rotation and "end every session of this subject" are Lua scripts, so a sign-out always wins against a refresh in progress. The second builds key names inside the script, which works on a single Redis server but not on Redis Cluster.
+
+**What rotation does and does not do.** It limits how long a leaked session ID is useful. It does not stop someone who is actively using a stolen one, who receives the new ID like the user would; `HttpOnly`, server-side revocation and least privilege address that.
 
 The cookie is `__Host-remitops_session`: HttpOnly, Secure, SameSite=Strict, Path=/. The `__Host-` prefix stops subdomains from setting it.
 

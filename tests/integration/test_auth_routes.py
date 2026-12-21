@@ -22,6 +22,7 @@ from remitops.identity.cookie import LOGIN_COOKIE
 from remitops.identity.crypto import TokenCipher
 from remitops.identity.login import LoginStateStore, login_key
 from remitops.identity.oidc import OidcClient
+from remitops.identity.refresh import SessionRefresher
 from remitops.identity.session import SessionStore
 from tests.unit.identity.test_oidc import CLIENT, OLD_KEY, Keycloak, signed
 from tests.unit.identity.test_oidc import settings as oidc_settings
@@ -84,10 +85,12 @@ async def site(settings: Settings, redis_client: Redis) -> AsyncIterator[Site]:
         absolute_timeout_seconds=28800,
     )
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(keycloak)) as http:
+        oidc = OidcClient(oidc_settings(), http)
         auth = Auth(
-            oidc=OidcClient(oidc_settings(), http),
+            oidc=oidc,
             logins=LoginStateStore(redis_client),
             sessions=sessions,
+            refresher=SessionRefresher(oidc, sessions),
             cookie_name=SESSION_COOKIE,
         )
         app = create_app(settings, checks={}, auth=auth)
