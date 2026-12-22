@@ -13,6 +13,7 @@ happens only under the session's lock, and only after reading the session again.
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 
 import structlog
 
@@ -39,10 +40,13 @@ class SessionRefresher:
         sessions: SessionStore,
         *,
         refresh_before_seconds: int = REFRESH_BEFORE_SECONDS,
+        on_ended: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
+        """on_ended(subject, reason) is called after Keycloak's refusal has ended a session."""
         self._oidc = oidc
         self._sessions = sessions
         self._refresh_before = refresh_before_seconds
+        self._on_ended = on_ended
 
     async def current(self, session_id: str) -> Session | None:
         """The session to serve a request with, refreshed if due. None: nobody is signed in.
@@ -81,6 +85,8 @@ class SessionRefresher:
         except (RefreshRefusedError, TokenError) as error:
             log.warning("session ended by refresh", subject=session.subject, reason=error.reason)
             await self._sessions.delete(session.session_id)
+            if self._on_ended is not None:
+                await self._on_ended(session.subject, error.reason)
             return None
         except (OidcError, TimeoutError) as error:
             reason = error.reason if isinstance(error, OidcError) else "timed out"

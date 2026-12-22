@@ -8,11 +8,13 @@ GET routes skip the CSRF check (identity/csrf.py), so they must never change any
 import json
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from remitops.api.permissions import any_signed_in_user, requires
 from remitops.api.session import SignedIn, csrf_token, signed_in
+from remitops.audit.log import AuditTrail, AuditUnavailableError
+from remitops.audit.verify import Verdict
 from remitops.harness.policy_file import LoadedPolicy
 
 # On the router, not on each route: a route added later cannot forget it.
@@ -52,3 +54,15 @@ async def admin_policy(request: Request) -> ActivePolicy:
         fingerprint=loaded.fingerprint,
         rules=json.loads(loaded.content),
     )
+
+
+@router.get("/audit/verify", dependencies=[requires("audit.read")])
+async def audit_verify(request: Request) -> Verdict:
+    """The check of the audit log's chain. A broken log is a verdict (200), not an error."""
+    trail: AuditTrail | None = request.app.state.audit
+    try:
+        if trail is None:
+            raise AuditUnavailableError("no audit trail configured")
+        return await trail.verify()
+    except AuditUnavailableError:
+        raise HTTPException(503, "Audit log unavailable") from None

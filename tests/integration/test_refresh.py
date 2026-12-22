@@ -295,3 +295,50 @@ async def test_the_reason_for_a_sign_out_is_logged_without_credentials(
     assert "invalid_grant" in str(logs)
     assert "refresh-token-1" not in str(logs)
     assert session.session_id not in str(logs)
+
+
+# --- Who is told when a refresh ends a session -----------------------------------------------
+
+
+@pytest.fixture
+async def reporting(
+    keycloak: RefreshingKeycloak, sessions: SessionStore
+) -> AsyncIterator[tuple[SessionRefresher, list[tuple[str, str]]]]:
+    ended: list[tuple[str, str]] = []
+
+    async def report(subject: str, reason: str) -> None:
+        ended.append((subject, reason))
+
+    transport = httpx2.MockTransport(keycloak.answer)
+    async with httpx2.AsyncClient(transport=transport) as http:
+        oidc = OidcClient(oidc_settings(), http)
+        yield SessionRefresher(oidc, sessions, on_ended=report), ended
+
+
+async def test_a_session_ended_by_a_refresh_is_reported(
+    reporting: tuple[SessionRefresher, list[tuple[str, str]]],
+    sessions: SessionStore,
+    keycloak: RefreshingKeycloak,
+) -> None:
+    refresher, ended = reporting
+    session = await session_expiring_in(sessions, 30)
+    keycloak.used.add("refresh-token-1")
+
+    await refresher.current(session.session_id)
+
+    [(subject, reason)] = ended
+    assert subject == "user-1"
+    assert "invalid_grant" in reason
+
+
+async def test_a_session_kept_through_an_outage_is_not_reported(
+    reporting: tuple[SessionRefresher, list[tuple[str, str]]],
+    sessions: SessionStore,
+    keycloak: RefreshingKeycloak,
+) -> None:
+    refresher, ended = reporting
+    session = await session_expiring_in(sessions, 30)
+    keycloak.token_outage = True
+
+    assert await refresher.current(session.session_id) is not None
+    assert ended == []

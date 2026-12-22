@@ -38,6 +38,7 @@ def test_who_may_call_which_route(settings: Settings) -> None:
     assert permissions_by_route(app.routes) == {
         "GET /api/v1/me": ["any signed-in user"],
         "GET /api/v1/admin/policy": ["admin.policy"],
+        "GET /api/v1/audit/verify": ["audit.read"],
     }
 
 

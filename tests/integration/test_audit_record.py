@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remitops.audit.log import record
+from remitops.audit.log import AuditUnavailableError, DatabaseAuditTrail, record
 from remitops.core.db_bootstrap import APP_ROLE, BootstrapSettings
 from tests.integration.conftest import APP_PASSWORD, url_for
 
@@ -85,3 +85,30 @@ async def test_a_wrong_entry_is_refused_before_it_reaches_the_database(
             await record(connection, event, "user-1", **details)
 
     assert await entries(engine) == []
+
+
+# --- The trail the API uses ------------------------------------------------------------------
+
+
+async def test_the_trail_writes_each_entry_in_a_transaction_of_its_own(engine: AsyncEngine) -> None:
+    trail = DatabaseAuditTrail(engine)
+
+    number = await trail.record("auth.signed_out", "user-1", keycloak_session_ended=True)
+
+    assert number == 1
+    assert await entries(engine) == [
+        (1, "auth.signed_out", "user-1", '{"keycloak_session_ended":true}')
+    ]
+
+
+async def test_an_unreachable_database_is_reported_as_unavailable() -> None:
+    # Nothing listens on port 1. The caller decides what that means for its request.
+    engine = create_async_engine(
+        "postgresql+psycopg://remitops_app:pw@127.0.0.1:1/db",
+        connect_args={"connect_timeout": 2},
+    )
+    try:
+        with pytest.raises(AuditUnavailableError):
+            await DatabaseAuditTrail(engine).record("auth.signed_in", "user-1")
+    finally:
+        await engine.dispose()

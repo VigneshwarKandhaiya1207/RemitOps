@@ -23,6 +23,7 @@ from structlog.testing import capture_logs
 
 from remitops.api import v1
 from remitops.api.app import create_app
+from remitops.api.audit_trail import report_ended_sessions
 from remitops.api.auth import Auth
 from remitops.api.session import SignedIn
 from remitops.core.settings import Settings
@@ -34,6 +35,7 @@ from remitops.identity.refresh import SessionRefresher
 from remitops.identity.session import Session, SessionStore, Tokens
 from remitops.identity.tokens import LOGOUT_EVENT
 from tests.integration.test_refresh import RefreshingKeycloak, session_expiring_in
+from tests.unit.audit.recorder import Recorder
 from tests.unit.identity.test_oidc import CLIENT, NEW_KEY, OLD_KEY, signed
 from tests.unit.identity.test_oidc import settings as oidc_settings
 
@@ -47,6 +49,7 @@ class Site:
     app: FastAPI
     keycloak: RefreshingKeycloak
     sessions: SessionStore
+    audit: Recorder
 
     async def get(
         self, path: str, session_id: str | None = None, **headers: str
@@ -96,14 +99,16 @@ async def site(settings: Settings, redis_client: Redis) -> AsyncIterator[Site]:
     )
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(keycloak.answer)) as http:
         oidc = OidcClient(oidc_settings(), http)
+        audit = Recorder()
         auth = Auth(
             oidc=oidc,
             logins=LoginStateStore(redis_client),
             sessions=sessions,
-            refresher=SessionRefresher(oidc, sessions),
+            refresher=SessionRefresher(oidc, sessions, on_ended=report_ended_sessions(audit)),
             cookie_name=COOKIE,
         )
-        yield Site(create_app(settings, checks={}, auth=auth), keycloak, sessions)
+        app = create_app(settings, checks={}, auth=auth, audit=audit)
+        yield Site(app, keycloak, sessions, audit)
 
 
 def new_session_id(response: httpx2.Response) -> str | None:
@@ -551,3 +556,78 @@ async def test_a_refused_logout_token_is_logged_without_the_token(site: Site) ->
 
     assert any("Logout" in str(line.get("reason")) for line in logs)
     assert token not in str(logs)
+
+
+# --- The audit log ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("keycloak_up", [True, False], ids=["keycloak-up", "keycloak-down"])
+async def test_signing_out_is_recorded(site: Site, keycloak_up: bool) -> None:
+    session = await session_expiring_in(site.sessions, 300)
+    if not keycloak_up:
+        site.keycloak.logout_reply = httpx2.Response(503)
+
+    await site.post("/auth/logout", session.session_id, x_csrf_token=session.csrf_token)
+
+    assert site.audit.entries == [
+        ("auth.signed_out", "user-1", {"keycloak_session_ended": keycloak_up})
+    ]
+
+
+async def test_signing_out_works_without_an_audit_entry(site: Site) -> None:
+    # Never keep someone signed in because the log is down.
+    session = await session_expiring_in(site.sessions, 300)
+    site.audit.down = True
+
+    with capture_logs() as logs:
+        response = await site.post(
+            "/auth/logout", session.session_id, x_csrf_token=session.csrf_token
+        )
+
+    assert response.status_code == 204
+    assert await site.sessions.load(session.session_id) is None
+    assert any(line["log_level"] == "error" and "audit" in line["event"] for line in logs)
+
+
+async def test_a_sign_out_by_keycloak_is_recorded(site: Site) -> None:
+    await signed_in_from(site, "kc-phone")
+
+    await site.post_from_keycloak({"logout_token": logout_token()})
+
+    assert site.audit.entries == [("auth.signed_out_by_keycloak", "user-1", {"sessions_ended": 1})]
+
+
+async def test_keycloak_signs_out_even_without_an_audit_entry(site: Site) -> None:
+    phone = await signed_in_from(site, "kc-phone")
+    site.audit.down = True
+
+    response = await site.post_from_keycloak({"logout_token": logout_token()})
+
+    assert response.status_code == 200
+    assert await site.sessions.load(phone.session_id) is None
+
+
+async def test_a_session_ended_by_a_refresh_is_recorded(site: Site) -> None:
+    session_id = await site.session_expiring_in(30)
+    site.keycloak.used.add("refresh-token-1")
+
+    await site.get("/api/v1/me", session_id)
+
+    [(event, subject, details)] = site.audit.entries
+    assert (event, subject) == ("auth.refresh_failed", "user-1")
+    assert "invalid_grant" in str(details["reason"])
+
+
+async def test_a_session_ended_by_a_refresh_stays_ended_when_the_audit_log_is_down(
+    site: Site,
+) -> None:
+    session_id = await site.session_expiring_in(30)
+    site.keycloak.used.add("refresh-token-1")
+    site.audit.down = True
+
+    with capture_logs() as logs:
+        response = await site.get("/api/v1/me", session_id)
+
+    assert response.status_code == 401
+    assert await site.sessions.load(session_id) is None
+    assert any(line["log_level"] == "error" and "audit" in line["event"] for line in logs)

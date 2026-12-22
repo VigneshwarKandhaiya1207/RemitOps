@@ -24,6 +24,7 @@ from remitops.identity.login import LoginStateStore, login_key
 from remitops.identity.oidc import OidcClient
 from remitops.identity.refresh import SessionRefresher
 from remitops.identity.session import SessionStore
+from tests.unit.audit.recorder import Recorder
 from tests.unit.identity.test_oidc import CLIENT, OLD_KEY, Keycloak, signed
 from tests.unit.identity.test_oidc import settings as oidc_settings
 
@@ -41,6 +42,7 @@ class Site:
     keycloak: Keycloak
     sessions: SessionStore
     redis: Redis
+    audit: Recorder
 
     async def start_login(self, path: str = "/auth/login") -> str:
         """Start a login; Keycloak will answer it with valid tokens. Returns the state."""
@@ -93,11 +95,12 @@ async def site(settings: Settings, redis_client: Redis) -> AsyncIterator[Site]:
             refresher=SessionRefresher(oidc, sessions),
             cookie_name=SESSION_COOKIE,
         )
-        app = create_app(settings, checks={}, auth=auth)
+        audit = Recorder()
+        app = create_app(settings, checks={}, auth=auth, audit=audit)
         async with httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=app), base_url=ORIGIN
         ) as browser:
-            yield Site(browser, keycloak, sessions, redis_client)
+            yield Site(browser, keycloak, sessions, redis_client, audit)
 
 
 def cookies_set(response: httpx2.Response) -> str:
@@ -276,3 +279,36 @@ async def test_the_reason_is_logged_without_the_code_or_state(site: Site) -> Non
     assert any("invalid_grant" in str(line.get("reason")) for line in logs)
     assert "c0de-value" not in str(logs)
     assert state not in str(logs)
+
+
+# --- The audit log ---------------------------------------------------------------------------
+
+
+async def test_a_sign_in_is_recorded_with_the_roles_it_brought(site: Site) -> None:
+    await site.callback(await site.start_login())
+
+    assert site.audit.entries == [
+        ("auth.signed_in", "user-1", {"roles": ["responder"], "teams": ["storefront"]})
+    ]
+
+
+async def test_a_refused_sign_in_is_not_recorded(site: Site) -> None:
+    # Anyone can cause one, so it would let strangers fill the log. The normal log has it.
+    state = await site.start_login()
+    site.keycloak.token_reply = httpx2.Response(400, json={"error": "invalid_grant"})
+
+    await site.callback(state)
+
+    assert site.audit.entries == []
+
+
+async def test_no_sign_in_without_an_audit_entry(site: Site) -> None:
+    site.audit.down = True
+    state = await site.start_login()
+
+    with capture_logs() as logs:
+        response = await site.callback(state)
+
+    assert_refused(response, status=503)
+    assert await site.session_count() == 0
+    assert any(line["log_level"] == "error" and "audit" in line["event"] for line in logs)

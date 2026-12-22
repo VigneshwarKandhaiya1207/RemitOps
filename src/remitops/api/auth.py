@@ -17,6 +17,8 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from redis.asyncio import Redis
 
+from remitops.api.audit_trail import must_record, report_ended_sessions
+from remitops.audit.log import AuditTrail, AuditUnavailableError
 from remitops.core.settings import Settings
 from remitops.identity.cookie import (
     LOGIN_COOKIE,
@@ -58,7 +60,9 @@ class Auth:
     cookie_name: str
 
     @classmethod
-    def open(cls, settings: Settings, redis: Redis, http: httpx2.AsyncClient) -> Self:
+    def open(
+        cls, settings: Settings, redis: Redis, http: httpx2.AsyncClient, audit: AuditTrail
+    ) -> Self:
         """Build it from the settings. Connects to nothing; the caller closes both clients."""
         session = settings.require_session()
         oidc = OidcClient(settings.require_oidc(), http)
@@ -72,7 +76,7 @@ class Auth:
             oidc=oidc,
             logins=LoginStateStore(redis),
             sessions=sessions,
-            refresher=SessionRefresher(oidc, sessions),
+            refresher=SessionRefresher(oidc, sessions, on_ended=report_ended_sessions(audit)),
             cookie_name=session.cookie_name,
         )
 
@@ -112,6 +116,19 @@ async def callback(request: Request, state: str = "", code: str = "", error: str
         user = await auth.oidc.verify(tokens, nonce=attempt.nonce)
     except (OidcError, TokenError) as failure:
         return _login_over(_refuse(failure.reason))
+    # Before the session exists: a sign-in that is not in the audit log does not happen.
+    try:
+        await must_record(
+            request,
+            "auth.signed_in",
+            user.subject,
+            roles=sorted(user.roles),
+            teams=sorted(user.teams),
+        )
+    except AuditUnavailableError as error:
+        log.error("sign-in refused: audit log unavailable", subject=user.subject, reason=str(error))
+        page = HTMLResponse(FAILED_PAGE, status_code=503, headers=NO_STORE)
+        return _login_over(page)
 
     previous = request.cookies.get(auth.cookie_name)
     if previous:
