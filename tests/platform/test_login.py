@@ -145,8 +145,16 @@ def test_the_api_knows_who_is_signed_in(app_url: str) -> None:
 
     assert response.status_code == 200
     user = response.json()
-    assert user.keys() == {"subject", "roles", "teams", "csrf_token"}
+    assert user.keys() == {
+        "subject",
+        "roles",
+        "teams",
+        "capabilities",
+        "policy_version",
+        "csrf_token",
+    }
     assert (user["roles"], user["teams"]) == (["responder"], ["storefront"])
+    assert user["capabilities"] == ["chat.use", "incident.read", "runbook.read", "telemetry.read"]
     assert response.headers["cache-control"] == "no-store"
 
 

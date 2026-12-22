@@ -534,7 +534,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 
 | Method and route | Capability |
 |---|---|
-| `GET /me` | any authenticated user |
+| `GET /me` | any authenticated user. Returns roles, teams, the user's own capabilities, the policy version and the CSRF token. |
 | `GET /incidents`, `GET /incidents/{id}` | `incident.read` (RLS scopes the rows) |
 | `GET /incidents/{id}/timeline` | `incident.read` |
 | `GET /incidents/{id}/runs/{run_id}` | `incident.read` |

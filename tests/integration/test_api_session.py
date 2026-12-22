@@ -148,6 +148,8 @@ async def test_me_says_who_is_signed_in_and_nothing_else(site: Site) -> None:
         "subject": "user-1",
         "roles": ["responder"],
         "teams": ["storefront"],
+        "capabilities": ["chat.use", "incident.read", "runbook.read", "telemetry.read"],
+        "policy_version": site.app.state.policy.policy.version,
         "csrf_token": session.csrf_token,
     }
     assert response.headers["cache-control"] == "no-store"
