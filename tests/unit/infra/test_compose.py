@@ -9,6 +9,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 INFRA_DIR = Path(__file__).resolve().parents[3] / "infra"
@@ -89,3 +90,15 @@ def test_setup_and_the_api_use_the_policy_inside_one_image() -> None:
     for service in ("setup", "api"):
         assert "volumes" not in services()[service]
         assert "REMITOPS_POLICY_PATH" not in environment(service)
+
+
+@pytest.mark.parametrize("service", ["keycloak", "neo4j"])
+def test_slow_starting_services_get_five_minutes_before_they_count_as_failed(
+    service: str,
+) -> None:
+    # Both are Java services. On a busy computer, a first start took almost 7 minutes; with less
+    # time, Compose gives up and starts nothing that depends on them. A start period does not slow
+    # a normal start: waiting ends as soon as the service is healthy.
+    healthcheck = services()[service]["healthcheck"]
+
+    assert healthcheck["start_period"] == "300s"
