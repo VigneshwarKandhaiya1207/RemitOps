@@ -193,6 +193,42 @@ services:
       redis-cache: { condition: service_healthy }
       neo4j: { condition: service_healthy }
 
+  # Celery workers, from the API's image: urgent and normal work in one, bulk in the other, so a
+  # long ingestion never delays an investigation. bulk has a single consumer, so the graph
+  # projector applies changes in order. Workers sign nobody in: no session key, no client secret.
+  worker:
+    image: remitops-api:dev
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["celery", "--app=remitops.workers.main", "worker", "--queues=urgent,normal",
+              "--concurrency=2", "--hostname=worker@%h", "--loglevel=INFO"]
+    environment:
+      <<: *remitops-env
+      WORKER_NAME: worker
+    # The image's own check calls the API's port; a worker answers a ping through the broker.
+    healthcheck: &worker-healthcheck
+      test: ["CMD-SHELL", "celery --app=remitops.workers.main inspect ping --timeout=10
+             --destination=$${WORKER_NAME}@$${HOSTNAME} >/dev/null"]
+      interval: 30s
+      timeout: 20s
+      start_period: 60s
+      retries: 3
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis-core: { condition: service_healthy }
+
+  worker-bulk:
+    image: remitops-api:dev
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["celery", "--app=remitops.workers.main", "worker", "--queues=bulk",
+              "--concurrency=1", "--hostname=bulk@%h", "--loglevel=INFO"]
+    environment:
+      <<: *remitops-env
+      WORKER_NAME: bulk
+    healthcheck: *worker-healthcheck
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis-core: { condition: service_healthy }
+
   # Runs once: issues the local CA and the edge's certificate into the tls volume (keys stay
   # there), and exports the CA certificate to infra/tls/export. Keeps what is still valid.
   certs:
