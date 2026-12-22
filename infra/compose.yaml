@@ -79,7 +79,9 @@ services:
           head -n 1 <&3 | grep -q ' 200 '
       interval: 5s
       timeout: 5s
-      start_period: 30s
+      # Generous, as for Keycloak: on a busy computer a start has taken almost 7 minutes. A normal
+      # start is not slowed down; waiting ends as soon as Neo4j answers.
+      start_period: 300s
       retries: 30
 
   # Keycloak's own database: identity data never shares a database or credentials with RemitOps.
