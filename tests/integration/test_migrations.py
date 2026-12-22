@@ -37,7 +37,7 @@ def test_the_version_table_lives_in_the_remitops_schema(
     ).fetchall()
     assert schemas == [("remitops",)]
     version = admin.execute("SELECT version_num FROM remitops.alembic_version").fetchall()
-    assert version == [("0004",)]
+    assert version == [("0005",)]
 
 
 def test_the_app_can_use_new_tables_but_cannot_change_the_schema(

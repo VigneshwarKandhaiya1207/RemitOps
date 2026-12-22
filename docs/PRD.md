@@ -165,7 +165,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTHZ-3 | **Layer 2, tool visibility:** a `wrap_model_call` middleware rebuilds the tool list before every model call from the effective permission. Tools the user lacks are never sent to the model. | P0 |
 | AUTHZ-4 | The `propose_action` tool's action-type enum is built per user, so the model cannot even name an action the user may not propose. | P0 |
 | AUTHZ-5 | **Layer 3, tool execution:** a `wrap_tool_call` middleware re-checks policy at call time. A denied call returns a fixed refusal message, writes an audit event and increments a metric. | P0 |
-| AUTHZ-6 | **Layer 4, data:** tools check ownership, and Postgres row-level security filters every query using per-request `SET LOCAL` settings (`remitops.subject`, `remitops.roles`, `remitops.teams`). | P0 |
+| AUTHZ-6 | **Layer 4, data:** tools check ownership, and Postgres row-level security filters every query using per-request `SET LOCAL` settings (`remitops.subject`, `remitops.roles`, `remitops.teams`, and `remitops.capabilities` from the same policy decision the code uses). | P0 |
 | AUTHZ-7 | Identity travels in LangGraph state and request context, never in the prompt. | P0 |
 | AUTHZ-8 | The application connects as a non-owner database role (`remitops_app`) so RLS cannot be bypassed. Migrations run as a separate role (`remitops_migrator`). | P0 |
 | AUTHZ-9 | Policy changes are reloaded without a restart and take effect on the next model call. | P1 |
@@ -219,7 +219,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | ID | Requirement | Priority |
 |---|---|---|
 | ACT-1 | Action types (initially: restart, scale, rollback, toggle feature flag) each have a risk tier and parameter bounds in `policy.yaml`. | P0 |
-| ACT-2 | The action policy returns exactly one of: deny (with reason), auto-run, or approval required (with the role needed). | P0 |
+| ACT-2 | The action policy returns exactly one of: deny (with a structured reason: the rule broken, such as a parameter bound or a change freeze, and why), auto-run, or approval required (with the role needed). The agent may use a denial's reason to propose a different action within the run's budget; code still decides every proposal. A call to a tool the user does not hold keeps the fixed refusal (AUTHZ-5), so it never reveals that the tool exists. | P0 |
 | ACT-3 | The approval UI shows the action, parameters, risk tier, evidence, proposer and policy reason. Approve and reject are CSRF-protected. | P0 |
 | ACT-4 | Approvers are checked for role, service scope and separation of duties in code. A database trigger enforces approver ≠ proposer as a second line. | P0 |
 | ACT-5 | Executor workers are plain code with no LLM. They re-check policy immediately before execution. | P0 |
