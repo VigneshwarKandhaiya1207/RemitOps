@@ -35,6 +35,7 @@ An agent that investigates incidents for people with different permissions must 
 - **`GET /api/v1/me`**: the signed-in user's roles and teams, and the CSRF token. Everything under `/api/v1` requires a session.
 - **Permission checks on every route**: each route under `/api` names the permission it needs, or says that any signed-in user may call it. If one says neither, the API does not start. A refusal answers 403 without saying what is missing, and is logged with the user, the permission, the reason and the policy version.
 - **`GET /api/v1/admin/policy`**: the active policy with its version and fingerprint, for administrators only.
+- **A tamper-evident audit log** in Postgres: sign-ins, sign-outs, sessions ended by Keycloak and every 403, with who, when and why. Entries are only ever added: the application cannot change or delete them, and a trigger stops the table's owner too. Each entry holds the hash of the one before, calculated by the database, so a changed or removed entry breaks the chain. If the log cannot be written, sign-in is refused, while signing out still works. `GET /api/v1/audit/verify` (auditors and admins) and `python -m remitops.audit.verify` recalculate every hash and report the first broken entry, or the latest hash: keep a copy of it, because a log rewritten from its first entry, or cut short, would still form a chain. Normal logs hold only a hash of the user's ID.
 - **One policy file**, [`policy/policy.yaml`](policy/policy.yaml): what each role and agent may do, what each tool requires, and how risky each action is. An unknown name, a missing part or a duplicate entry refuses the whole file, and some rules hold whatever it says: an administrator never operates, an agent never approves. Each deployed version is kept in Postgres with its rules; reusing a version for other rules stops the deployment. The API does not start with an invalid policy. One set of pure functions answers "may this person, through this agent, do this?" from it, and property tests attack those answers with random policies. Every API route asks them; agent tools do not yet.
 - **Checks on every pull request**: secret scan of the full history, file hygiene, Ruff, mypy (strict), import contracts, unit tests, integration tests against a real Postgres and Redis, and smoke tests of the whole platform: the image is built, every service started, and a request's trace followed into Jaeger.
 
@@ -149,7 +150,7 @@ REMITOPS_TLS_CA="$(git rev-parse --show-toplevel)/infra/tls/export/remitops-loca
   REMITOPS_APP_URL=https://remitops.localhost REMITOPS_KEYCLOAK_URL=https://auth.remitops.localhost \
   REMITOPS_PLATFORM_URL=http://127.0.0.1:8001 REMITOPS_JAEGER_URL=http://127.0.0.1:16686 \
   REMITOPS_PLATFORM_REDIS_URL=redis://127.0.0.1:6379/0 \
-  uv run pytest -m platform -v      # 48 passed
+  uv run pytest -m platform -v      # 50 passed
 ```
 
 A test whose variable is not set is skipped: without `REMITOPS_JAEGER_URL` (after `dc up`, with no Jaeger) the two trace tests, without `REMITOPS_APP_URL` the edge and sign-in tests, without `REMITOPS_KEYCLOAK_URL` the Keycloak tests, without `KEYCLOAK_ADMIN_PASSWORD` the refresh tests, without `REMITOPS_PLATFORM_REDIS_URL` the two sign-in tests that look up the session (they only read). The `export` line takes only the Keycloak variables from `.env`, not the whole file.

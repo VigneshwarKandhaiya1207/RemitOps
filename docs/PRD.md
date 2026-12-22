@@ -154,7 +154,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTH-6 | Refresh tokens rotate. The session ID rotates on refresh. Roles are re-read from the new token. | P0 |
 | AUTH-7 | Back-channel logout endpoint validates the signed logout token and deletes the session it names, or all sessions of the subject if it names none. | P0 |
 | AUTH-8 | Service-to-service calls (simulator, workers) use Keycloak service accounts with client credentials. | P0 |
-| AUTH-9 | Login, logout, refresh failure and forced logout are written to the audit log. | P0 |
+| AUTH-9 | Login, logout, refresh failure and forced logout are written to the audit log. If the entry cannot be written, login is refused; logout still happens. | P0 |
 
 ### 7.2 Authorization and tool visibility (AUTHZ)
 

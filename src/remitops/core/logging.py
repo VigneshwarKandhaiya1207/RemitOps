@@ -6,6 +6,7 @@ Celery) go through the same pipeline. Redaction runs last, after tracebacks are 
 secrets are never written, whoever logged them.
 """
 
+import hashlib
 import logging
 import re
 import sys
@@ -69,6 +70,18 @@ def redact_secrets(_logger: WrappedLogger, _method: str, event_dict: EventDict) 
     return redacted
 
 
+def hash_subject(_logger: WrappedLogger, _method: str, event_dict: EventDict) -> EventDict:
+    """structlog processor: replace a user's ID with the first 16 hex digits of its SHA-256.
+
+    The audit log holds the ID itself. Logs travel further, so they only allow following one
+    user's lines, or finding them by hashing a known ID the same way.
+    """
+    subject = event_dict.pop("subject", None)
+    if isinstance(subject, str):
+        event_dict["subject_hash"] = hashlib.sha256(subject.encode()).hexdigest()[:16]
+    return event_dict
+
+
 def add_trace_ids(_logger: WrappedLogger, _method: str, event_dict: EventDict) -> EventDict:
     """structlog processor: add the current span's IDs, in the hex format Tempo uses."""
     context = trace.get_current_span().get_span_context()
@@ -109,6 +122,7 @@ def configure_logging(level: str = "INFO") -> None:
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.processors.format_exc_info,
+            hash_subject,
             redact_secrets,  # after format_exc_info, so tracebacks are redacted too
             structlog.processors.JSONRenderer(),
         ],

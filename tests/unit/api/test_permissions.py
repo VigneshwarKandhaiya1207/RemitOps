@@ -17,6 +17,7 @@ from remitops.api.session import signed_in
 from remitops.harness.policy import Capability
 from remitops.harness.policy_file import load_policy
 from remitops.identity.principal import Principal
+from tests.unit.audit.recorder import Recorder
 from tests.unit.harness.test_decisions import CAPABILITIES
 
 POLICY = load_policy(Path(__file__).resolve().parents[3] / "policy" / "policy.yaml")
@@ -27,6 +28,8 @@ class Site:
         self.calls: list[str] = []  # the routes that really ran
         self.app = FastAPI()
         self.app.state.policy = POLICY
+        self.audit = Recorder()
+        self.app.state.audit = self.audit
         for capability in get_args(Capability):
             self._add_route(capability)
 
@@ -124,3 +127,46 @@ async def test_the_roles_are_read_on_every_request(site: Site) -> None:
     after = await site.post("admin.policy")
 
     assert (before.status_code, after.status_code) == (200, 403)
+
+
+# --- The audit log ---------------------------------------------------------------------------
+
+
+async def test_a_refusal_is_recorded_in_the_audit_log(site: Site) -> None:
+    site.sign_in("viewer")
+
+    await site.post("admin.policy")
+
+    assert site.audit.entries == [
+        (
+            "authz.refused",
+            "user-1",
+            {
+                "capability": "admin.policy",
+                "reason": "not_granted",
+                "policy_version": POLICY.policy.version,
+                "method": "POST",
+                "path": "/admin.policy",
+            },
+        )
+    ]
+
+
+async def test_an_allowed_request_is_not_recorded(site: Site) -> None:
+    site.sign_in("admin")
+
+    await site.post("admin.policy")
+
+    assert site.audit.entries == []
+
+
+async def test_a_refusal_stays_a_refusal_when_the_audit_log_is_down(site: Site) -> None:
+    site.sign_in("viewer")
+    site.audit.down = True
+
+    with capture_logs() as logs:
+        response = await site.post("admin.policy")
+
+    assert response.status_code == 403
+    assert site.calls == []
+    assert any(line["log_level"] == "error" and "audit" in line["event"] for line in logs)

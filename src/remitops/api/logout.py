@@ -16,6 +16,7 @@ import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
+from remitops.api.audit_trail import try_record
 from remitops.api.auth import NO_STORE, Auth
 from remitops.api.session import refuse_forged_change
 from remitops.identity.cookie import clear_session_cookie
@@ -42,8 +43,16 @@ async def logout(request: Request) -> Response:
                 subject=session.subject,
                 reason=error.reason,
             )
+            keycloak_session_ended = False
         else:
             log.info("signed out", subject=session.subject)
+            keycloak_session_ended = True
+        await try_record(
+            request,
+            "auth.signed_out",
+            session.subject,
+            keycloak_session_ended=keycloak_session_ended,
+        )
     response = Response(status_code=204, headers=NO_STORE)
     clear_session_cookie(response, auth.cookie_name)
     return response
@@ -67,6 +76,7 @@ async def backchannel_logout(request: Request) -> Response:
             ended.subject, ended.keycloak_session
         )
     log.info("signed out by Keycloak", subject=ended.subject, sessions_ended=count)
+    await try_record(request, "auth.signed_out_by_keycloak", ended.subject, sessions_ended=count)
     return Response(status_code=200, headers=NO_STORE)
 
 

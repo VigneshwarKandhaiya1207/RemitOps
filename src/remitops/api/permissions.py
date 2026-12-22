@@ -17,6 +17,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.routing import iter_route_contexts
 from starlette.routing import BaseRoute
 
+from remitops.api.audit_trail import try_record
 from remitops.api.session import SignedIn
 from remitops.harness.decisions import can, effective
 from remitops.harness.policy import Capability
@@ -39,15 +40,15 @@ class Requires:
         loaded: LoadedPolicy = request.app.state.policy
         decision = can(effective(user, None, loaded.policy), self.capability)
         if not decision:
-            log.warning(
-                "permission refused",
-                subject=user.subject,
-                capability=self.capability,
-                reason=decision.reason,
-                policy_version=decision.policy_version,
-                method=request.method,
-                path=request.url.path,
-            )
+            details = {
+                "capability": self.capability,
+                "reason": decision.reason,
+                "policy_version": decision.policy_version,
+                "method": request.method,
+                "path": request.url.path,
+            }
+            log.warning("permission refused", subject=user.subject, **details)
+            await try_record(request, "authz.refused", user.subject, **details)
             # The details are for us: the caller learns only that their role does not allow it.
             raise HTTPException(403, "Not allowed for your role")
 

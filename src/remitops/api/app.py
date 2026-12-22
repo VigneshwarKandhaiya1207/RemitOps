@@ -24,6 +24,7 @@ from remitops.api.logout import router as logout_router
 from remitops.api.permissions import check_declared
 from remitops.api.session import SessionCookieMiddleware
 from remitops.api.v1 import router as v1_router
+from remitops.audit.log import AuditTrail, DatabaseAuditTrail
 from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
@@ -37,12 +38,13 @@ def create_app(
     tracer_provider: TracerProvider | None = None,
     checks: Mapping[str, Check] | None = None,
     auth: Auth | None = None,
+    audit: AuditTrail | None = None,
 ) -> FastAPI:
     """Build the API.
 
-    Tests pass settings, a tracer provider, stub readiness checks and their own sign-in parts. In
-    production all four are omitted: settings come from the environment, the provider is built
-    here, and the rest comes from real clients opened at startup.
+    Tests pass settings, a tracer provider, stub readiness checks, their own sign-in parts and
+    audit trail. In production all five are omitted: settings come from the environment, the
+    provider is built here, and the rest comes from real clients opened at startup.
     """
     settings = settings or get_settings()
     if checks is None:
@@ -63,7 +65,10 @@ def create_app(
             resources = Resources.open(settings)
             app.state.checks = resources.checks()
             http = httpx2.AsyncClient()  # calls to Keycloak; each sets its own timeout
-            app.state.auth = auth or Auth.open(settings, resources.redis_core, http)
+            app.state.audit = audit or DatabaseAuditTrail(resources.engine)
+            app.state.auth = auth or Auth.open(
+                settings, resources.redis_core, http, app.state.audit
+            )
         else:
             app.state.checks = dict(checks)
         try:
@@ -87,6 +92,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.auth = auth
+    app.state.audit = audit  # None until start-up opens the database, unless a test passes one
     app.state.policy = policy
     app.include_router(health_router)
     app.include_router(auth_router)

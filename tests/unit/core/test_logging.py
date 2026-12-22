@@ -1,5 +1,6 @@
 """Structured logging: one JSON object per line, trace correlation, and secrets never written."""
 
+import hashlib
 import json
 import logging
 import sys
@@ -147,3 +148,23 @@ def test_access_log_lines_without_a_query_string_are_unchanged(
     )
 
     assert last_line(capsys)["event"] == '172.18.0.5:51000 - "GET /readyz HTTP/1.1" 200'
+
+
+def test_a_user_id_is_logged_only_as_a_hash(capsys: pytest.CaptureFixture[str]) -> None:
+    # The audit log holds the ID itself. To find someone's lines, hash their ID the same way.
+    configure_logging("INFO")
+    structlog.get_logger().warning("change refused", subject="0b6f4c1e-user-1")
+
+    line = last_line(capsys)
+    assert "subject" not in line
+    assert line["subject_hash"] == hashlib.sha256(b"0b6f4c1e-user-1").hexdigest()[:16]
+    assert "0b6f4c1e-user-1" not in json.dumps(line)
+
+
+def test_a_line_without_a_user_gets_no_hash(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+    structlog.get_logger().info("started", subject=None)
+
+    line = last_line(capsys)
+    assert line.get("subject") is None
+    assert "subject_hash" not in line

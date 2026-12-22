@@ -171,6 +171,20 @@ def test_only_an_admin_may_read_the_policy(app_url: str, username: str, status: 
     assert browser.get(f"{app_url}/api/v1/admin/policy").status_code == status
 
 
+@pytest.mark.parametrize(("username", "status"), [("aria.auditor", 200), ("vera.viewer", 403)])
+def test_an_auditor_can_check_the_audit_log(app_url: str, username: str, status: int) -> None:
+    browser = Browser()
+    assert browser.get(f"{app_url}/api/v1/audit/verify").status_code == 401
+    browser.get(sign_in(browser, app_url, username))
+
+    response = browser.get(f"{app_url}/api/v1/audit/verify")
+
+    assert response.status_code == status
+    if status == 200:  # the sign-in just now is in the chain, so it is not empty
+        assert response.json()["intact"] is True
+        assert response.json()["checked"] >= 1
+
+
 def test_signing_out_ends_the_session_here_and_at_keycloak(app_url: str) -> None:
     browser = Browser()
     browser.get(sign_in(browser, app_url, "vera.viewer"))
