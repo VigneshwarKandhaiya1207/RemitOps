@@ -426,15 +426,20 @@ An extracted entity's name is shown to the model only if at least one of its `so
 
 **Roles.** `remitops_migrator` owns the `remitops` schema and runs Alembic. `remitops_app` has only the grants it needs: no DDL, no UPDATE or DELETE on `audit_log`, and it is not the table owner, so RLS always applies to it (`FORCE ROW LEVEL SECURITY` is also set).
 
-**RLS context.** At the start of each transaction:
+**RLS context.** Every transaction on behalf of a user goes through `as_user(engine, user, statement_timeout_ms=...)` in `remitops/core/db.py`, which starts it with:
 
 ```sql
 SELECT set_config('remitops.subject', :subject, true),
        set_config('remitops.roles',   :roles_csv, true),
-       set_config('remitops.teams',   :teams_csv, true);
+       set_config('remitops.teams',   :teams_csv, true),
+       set_config('statement_timeout', :timeout, true);
 ```
 
-The third argument `true` makes the settings transaction-local, which is what makes this safe behind a transaction-pooling connection pooler. A transaction with no settings sees nothing, because every policy compares against them.
+The third argument `true` makes the settings transaction-local, which is what makes this safe behind a transaction-pooling connection pooler: an integration test reuses one connection and finds nothing left behind. A transaction with no settings sees nothing, because every policy compares against them.
+
+- Roles and teams are sent sorted, as comma-separated lists. A subject that is empty, or a role or team name that is empty or contains a comma, raises `InvalidAskerError` before any connection is taken: a comma would turn one name into two.
+- `user` is anything with `subject`, `roles` and `teams` (a `Principal` fits), because `core` imports nothing above it.
+- The few places that open a transaction directly use only tables without row-level security, or run before anyone signs in: the audit log and its verifier, the policy versions, the readiness check and the bootstrap. A unit test reads the source and fails if that list changes, either way, so a new direct connection is a decision a reviewer sees.
 
 **Example policy** (chunks, through their document):
 
