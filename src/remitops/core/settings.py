@@ -57,6 +57,25 @@ class RedisSettings(_Group):
         return value
 
 
+class WorkerSettings(_Group):
+    """Celery workers. The broker is Redis core; these say how long a task may take."""
+
+    # How long Redis waits for a task to be acknowledged before handing it to another worker.
+    # Above the longest a task may run, or a task still running would start a second time.
+    visibility_timeout_seconds: int = Field(default=7200, ge=10)
+    # The hard time limit every task gets unless it sets its own; a warning comes at 90%.
+    time_limit_seconds: int = Field(default=600, ge=1)
+
+    @model_validator(mode="after")
+    def _visibility_above_time_limit(self) -> Self:
+        if self.visibility_timeout_seconds <= self.time_limit_seconds:
+            raise ValueError(
+                "workers.visibility_timeout_seconds must be longer than workers.time_limit_seconds,"
+                " or a task still running would be handed to a second worker"
+            )
+        return self
+
+
 class GraphSettings(_Group):
     uri: str
     user: str = "neo4j"
@@ -177,6 +196,7 @@ class Settings(BaseSettings):
     redis: RedisSettings
     graph: GraphSettings
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
+    workers: WorkerSettings = Field(default_factory=WorkerSettings)
     # Only processes that sign users in (the API) are given the session key and the client secret.
     session: SessionSettings | None = None
     oidc: OidcSettings | None = None

@@ -527,10 +527,14 @@ Celery with Redis core as the broker.
 
 | Setting | Value |
 |---|---|
-| Queues | `urgent` (sev1 runs, approvals resumed), `normal` (other runs, chat side tasks), `bulk` (ingestion, re-embed, evaluation) |
-| Reliability | `task_acks_late=True`, `task_reject_on_worker_lost=True`, `worker_prefetch_multiplier=1`, broker `visibility_timeout` above the longest run budget |
-| Timeouts | soft and hard time limits per task, derived from the run budget |
+| Queues | `urgent` (sev1 runs, approvals resumed), `normal` (other runs, chat side tasks), `bulk` (ingestion, re-embed, evaluation). Each has its own direct exchange and routing key, both its name: a queue without them takes the default queue's, and a task sent to one would be delivered to all three. A misspelt queue fails (`task_create_missing_queues=False`). |
+| Reliability | `task_acks_late=True`, `task_reject_on_worker_lost=True`, `worker_prefetch_multiplier=1`, broker `visibility_timeout` (`workers.visibility_timeout_seconds`, 7200 by default) above the longest a task may run; settings that break this are refused at start-up. Workers look for abandoned tasks every 10 s (Kombu's `unacked_restore_interval` 10, `unacked_restore_throttle` 1; its default throttle would look only every 100 s). |
+| Timeouts | a hard time limit per task (`workers.time_limit_seconds`, 600 by default, or the task's own) with a soft limit at 90%; a task allowed to outlive the visibility timeout stops the worker from starting |
+| Messages | JSON only (pickle would let whoever can write to the broker run code in a worker); no results stored in Redis, since tasks write to Postgres |
+| Arguments | identifiers only: `UUID`, `int`, `bool`, or a `str` whose name ends in `_id` or `_name`. Arguments are visible to anyone who can read the broker or Flower. Checked when the application is finalised, so a task that breaks the rule stops the worker before it takes a task. |
 | Retries | only for idempotent tasks, exponential backoff with jitter |
+
+Locally, Compose runs two workers from the API's image: `worker` (`urgent` and `normal`, concurrency 2) and `worker-bulk` (`bulk`, concurrency 1), about 170 MB together. Each answers a ping through the broker as its health check. Workers run on Linux: on Windows, Celery's blocking loop never reaches Kombu's look for abandoned tasks, so an integration test that kills a worker mid-task and sees the task run again runs on Linux only (in CI).
 
 The `bulk` queue also runs knowledge-graph extraction and the graph projector (a single consumer, so outbox order is preserved).
 

@@ -22,6 +22,7 @@ dependencies = [
   "httpx2>=2.18.1",
   "pyjwt[crypto]>=2.10",
   "pyyaml>=6.0",
+  "celery[redis]>=5.7",
 ]
 
 [dependency-groups]
@@ -64,6 +65,11 @@ mypy_path = "src"
 
 [[tool.mypy.overrides]]
 module = ["opentelemetry.instrumentation.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Celery ships no type information. (Kombu does, so it is checked.)
+module = ["celery", "celery.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
