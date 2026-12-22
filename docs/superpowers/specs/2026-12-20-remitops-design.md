@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     session: SessionSettings      # encryption key, idle timeout 30 min, absolute timeout 8 h
     models: ModelSettings         # small/strong/fallback: provider + model, timeouts, retries
     embeddings: EmbeddingSettings # provider, model, dimensions
-    rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k, graph_expansion, reranker
+    rag: RagSettings              # min_relevance, min_sources, top_k, rrf_k, rrf_weights, graph_expansion, reranker
     graph: GraphSettings          # uri, user, password: SecretStr, database, query_timeout_ms, max_depth=3
     budgets: BudgetSettings       # max_model_calls, max_tool_calls, max_tokens, max_seconds
     telemetry: TelemetrySettings  # otlp_endpoint, service_name, capture_content=False
@@ -224,7 +224,7 @@ Agents are built with LangChain v1 `create_agent` and a fixed middleware stack, 
 | 2 | `ToolVisibilityMiddleware` | `wrap_model_call` | Replaces the request's tool list with `visible_tools(grant)`. Rebuilds the `propose_action` schema with an enum of `proposable_actions(grant)`. Records the tool names sent, for the leak suite. |
 | 3 | `ToolGateMiddleware` | `wrap_tool_call` | Re-checks `can()` for the tool and its target resource. On denial returns the fixed refusal `"This tool is not available for your role."`, writes `tool_calls` and audit rows, increments `remitops_tool_denials_total`. Never raises into the model. |
 | 4 | `EvidenceSanitizerMiddleware` | `wrap_tool_call` (after) | Redacts, strips instruction-like lines, wraps the result in `<untrusted_evidence source=... chunk_id=...>`. |
-| 5 | `OutputValidationMiddleware` | after model | Validates the structured output schema, citations ⊆ chunk IDs retrieved in this run, PII and secret scan. On failure: one repair retry with the validation error, then fail closed. |
+| 5 | `OutputValidationMiddleware` | after model | Validates the structured output schema, citations ⊆ chunk IDs retrieved in this run, each citation's quote found verbatim (after whitespace normalisation) in its chunk, PII and secret scan. On failure: one repair retry with the validation error, then fail closed. |
 | 6 | `LedgerMiddleware` | `wrap_model_call` | Writes `llm_calls` (tokens, cost, latency, provider prompt-cache hit, prompt version). |
 
 The same stack is used by the chat agent and by the investigate node of the workflow. Only the agent ceiling differs.
@@ -252,7 +252,7 @@ Detection patterns live in versioned data files with their own test fixtures, so
 ## 7. Knowledge and retrieval
 
 **Ingestion** runs on the `bulk` queue: `fetch_source → parse → chunk → redact → embed → upsert`.
-- Fetchers exist only for allow-listed sources (GitLab runbooks, Prometheus and Kubernetes alert runbooks, Kubernetes docs). Each fetcher pins the source's licence and records it in `sources`.
+- Fetchers exist only for sources declared in a reviewed `sources.yaml`: today `openshift/runbooks`, `prometheus-operator/runbooks` and the debugging guides in `kubernetes/website`. Each row in `sources` has a `kind`: an `open_source` source records its SPDX licence and the commit fetched (`revision`); an `internal` source, the company's own runbooks, has no licence. The database refuses an open-source source without a licence and an internal one with a licence.
 - Chunking is Markdown heading-aware, about 500 tokens with 15% overlap. The heading path is kept as chunk metadata.
 - A document whose content hash hasn't changed is skipped.
 - Redaction runs before embedding, so no PII reaches an embedding provider.
@@ -271,8 +271,8 @@ WITH v AS (
   FROM chunks c, websearch_to_tsquery('english', :qtext) q
   WHERE c.tsv @@ q LIMIT :k_candidates
 )
-SELECT id, sum(1.0 / (:rrf_k + r)) AS score
-FROM (SELECT * FROM v UNION ALL SELECT * FROM t) s
+SELECT id, sum(w / (:rrf_k + r)) AS score
+FROM (SELECT *, :w_vector AS w FROM v UNION ALL SELECT *, :w_text AS w FROM t) s
 GROUP BY id ORDER BY score DESC LIMIT :top_k;
 ```
 
@@ -293,7 +293,7 @@ Key parts:
 |---|---|---|
 | `corpus_gen` | `corpus_state.generation`, read in the same transaction as the search (§8) | any document, chunk, ACL or active-embedding change |
 | `model_id`, `model_revision` | `embedding_models` registry row of the active model, not the configured name | the active embedding model changes or a model revision is pinned |
-| `retrieval_cfg_hash` | sha256 of chunker version, `top_k`, `k_candidates`, `rrf_k`, `min_relevance`, `min_sources` | retrieval or chunking settings change |
+| `retrieval_cfg_hash` | sha256 of chunker version, `top_k`, `k_candidates`, `rrf_k`, `rrf_weights`, `min_relevance`, `min_sources` | retrieval or chunking settings change |
 | `acl_fp` | sha256 of policy version + sorted roles + sorted teams | the user's roles or teams change, or the policy changes |
 
 **Read path**
@@ -399,7 +399,7 @@ ORDER BY depth LIMIT 50
 1. Hybrid search (§7) gives candidate chunks.
 2. Entity linking: service, component and alert names in the question or triage are matched deterministically to graph nodes.
 3. Graph expansion (if `rag.graph_expansion` is on): chunks that `MENTIONS` the linked entities and their one-hop neighbours, plus runbooks of services within one dependency hop, all constrained to the allowed service set. Gives chunk IDs with a lower prior weight.
-4. Reciprocal rank fusion of both candidate lists.
+4. Weighted reciprocal rank fusion of both candidate lists (`rag.rrf_weights`: vector, text and graph, equal by default). The weights are set from the retrieval ablation (S4-16), never by hand-picked ratios.
 5. Reranker (if `rag.reranker` is on): a `Reranker` protocol (local cross-encoder or API) re-scores the top 30. Model and version are part of `retrieval_cfg_hash`.
 6. **Re-load every chunk from Postgres under RLS.** Anything the user cannot read disappears.
 7. Evidence gate.
