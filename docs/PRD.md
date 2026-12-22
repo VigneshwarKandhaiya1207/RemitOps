@@ -180,7 +180,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | GRD-1 | **Input:** length and structure limits, prompt-injection and secret patterns, per-user token-bucket rate limit in Redis. Pattern matching is **defence in depth only**: patterns can always be evaded. The real protection is architectural: tools a user lacks never reach the model (AUTHZ-3 to AUTHZ-5) and data is filtered by row-level security (AUTHZ-6), so a successful injection still cannot reach anything the user couldn't. | P0 |
 | GRD-2 | **Evidence handling:** retrieved and tool-returned content is wrapped and labelled as untrusted. Instruction-like lines are stripped. PII and secrets are redacted using regex plus checksum validators (for example, Luhn for card numbers). | P0 |
 | GRD-3 | **Evidence gate:** if retrieval does not meet a minimum relevance score and a minimum number of distinct sources, no LLM call is made. The incident is marked insufficient evidence and escalated. | P0 |
-| GRD-4 | **Output:** responses must match a Pydantic schema. Every citation must be a chunk ID that was actually retrieved for this user in this run. Output is scanned for PII and secrets. | P0 |
+| GRD-4 | **Output:** responses must match a Pydantic schema. Every citation must be a chunk ID that was actually retrieved for this user in this run, with a short verbatim quote that code finds in that chunk. Output is scanned for PII and secrets. | P0 |
 | GRD-5 | **Action:** parameters are checked against bounds, targets against CMDB scope, and the request against risk tier, separation of duties and the autonomy ceiling. | P0 |
 | GRD-6 | **Budget:** caps on model calls, tool calls, tokens and wall-clock time per run. A breach ends the run with status `budget_exceeded`. | P0 |
 | GRD-7 | Every guardrail trigger is audited and counted in metrics with its rule ID. | P0 |
@@ -189,11 +189,11 @@ All guardrails are deterministic code. None is a prompt instruction.
 
 | ID | Requirement | Priority |
 |---|---|---|
-| RAG-1 | Ingest openly licensed operational content: GitLab runbooks (MIT), Prometheus and Kubernetes alert runbooks (Apache 2.0), Kubernetes documentation (CC BY 4.0). No source with a non-commercial or no-derivatives licence. | P0 |
+| RAG-1 | Ingest openly licensed operational content from GitHub: OpenShift alert runbooks (`openshift/runbooks`, Apache 2.0), Prometheus Operator runbooks (`prometheus-operator/runbooks`, Apache 2.0) and Kubernetes debugging guides (`kubernetes/website`, CC BY 4.0), each pinned to a commit. No source with a non-commercial, no-derivatives, copyleft or missing licence. A company's own runbooks are `internal` sources: they need no licence, only an owner team and access entries. Citations show each open-source document's source and licence, for attribution. | P0 |
 | RAG-2 | Every source records its licence and URL. `SOURCES.md` lists them with attribution. | P0 |
 | RAG-3 | Documents carry classification, owner team, version and content hash. Access is granted through a `document_acl` table. | P0 |
 | RAG-4 | Ingestion runs as Celery jobs: fetch, parse, chunk, redact, embed. Re-ingesting an unchanged document is a no-op (hash check). | P0 |
-| RAG-5 | Hybrid search: pgvector HNSW similarity plus Postgres full-text (`tsvector`), fused into one ranking, always under RLS. | P0 |
+| RAG-5 | Hybrid search: pgvector HNSW similarity plus Postgres full-text (`tsvector`), fused into one ranking by weighted reciprocal rank fusion, always under RLS. The weights are settings, equal by default and set from evaluation results. | P0 |
 | RAG-6 | One embeddings table per embedding model, registered in `embedding_models`. Switching models triggers a re-embed job. Two models never share a vector table. | P0 |
 | RAG-7 | Embeddings and retrieval results (chunk IDs and scores only) are cached in the cache Redis. Retrieval keys include the corpus generation, the embedding model ID, a retrieval-settings hash and an ACL fingerprint. Any ingestion, deletion, ACL change or model switch bumps the corpus generation, so stale results are never served. | P0 |
 | RAG-9 | The cache is never an authority: it stores no document content, and every cache hit is re-loaded from Postgres under RLS. | P0 |
