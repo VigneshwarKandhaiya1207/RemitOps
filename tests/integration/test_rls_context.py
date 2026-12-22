@@ -4,8 +4,8 @@ The application keeps a pool of connections, and behind Supabase's transaction p
 transaction on a connection may serve someone else. So these tests use a pool of exactly one
 connection, check that it really is the same one, and look for anything left behind.
 
-The row-level security rules arrive in S2-3. To see the settings at work, each test adds a
-temporary rule, as the test administrator: a document is visible to the team that owns it.
+The settings are seen at work through the real row-level security rules (S2-3): the test runbook
+may be read by the storefront team.
 """
 
 from collections.abc import AsyncIterator
@@ -25,6 +25,7 @@ from tests.integration.test_knowledge_tables import add_runbook
 pytestmark = pytest.mark.integration
 
 TIMEOUT_MS = 15_000
+READ = frozenset({"runbook.read"})
 STOREFRONT = Principal(
     subject="sam-subject",
     roles=frozenset({"responder"}),
@@ -43,11 +44,7 @@ PAYMENTS = Principal(
 async def engine(
     admin: psycopg.Connection[TupleRow], migrated: BootstrapSettings
 ) -> AsyncIterator[AsyncEngine]:
-    add_runbook(admin)  # owned by storefront
-    admin.execute(
-        "CREATE POLICY test_owner_team ON remitops.documents FOR SELECT TO remitops_app"
-        " USING (owner_team = ANY (string_to_array(current_setting('remitops.teams', true), ',')))"
-    )
+    add_runbook(admin)  # readable by the storefront team
     # One connection, reused by every transaction: whatever one leaves behind, the next sees.
     engine = create_async_engine(
         url_for(migrated, APP_ROLE, APP_PASSWORD), pool_size=1, max_overflow=0
@@ -61,23 +58,36 @@ async def scalar(connection: AsyncConnection, query: str) -> object:
 
 
 async def test_inside_the_transaction_postgres_knows_who_is_asking(engine: AsyncEngine) -> None:
-    async with as_user(engine, STOREFRONT, statement_timeout_ms=TIMEOUT_MS) as connection:
+    async with as_user(
+        engine, STOREFRONT, capabilities=READ, statement_timeout_ms=TIMEOUT_MS
+    ) as connection:
         settings = (
             await connection.execute(
                 text(
                     "SELECT current_setting('remitops.subject'), current_setting('remitops.roles'),"
-                    " current_setting('remitops.teams'), current_setting('statement_timeout')"
+                    " current_setting('remitops.teams'), current_setting('remitops.capabilities'),"
+                    " current_setting('statement_timeout')"
                 )
             )
         ).one()
 
-    assert tuple(settings) == ("sam-subject", "responder", "storefront", "15s")
+    assert tuple(settings) == (
+        "sam-subject",
+        "responder",
+        "storefront",
+        "runbook.read",
+        "15s",
+    )
 
 
 async def test_each_user_reads_only_what_the_rule_allows_them(engine: AsyncEngine) -> None:
-    async with as_user(engine, STOREFRONT, statement_timeout_ms=TIMEOUT_MS) as connection:
+    async with as_user(
+        engine, STOREFRONT, capabilities=READ, statement_timeout_ms=TIMEOUT_MS
+    ) as connection:
         storefront = await scalar(connection, "SELECT count(*) FROM remitops.documents")
-    async with as_user(engine, PAYMENTS, statement_timeout_ms=TIMEOUT_MS) as connection:
+    async with as_user(
+        engine, PAYMENTS, capabilities=READ, statement_timeout_ms=TIMEOUT_MS
+    ) as connection:
         payments = await scalar(connection, "SELECT count(*) FROM remitops.documents")
 
     assert (storefront, payments) == (1, 0)
@@ -91,7 +101,9 @@ async def test_a_transaction_without_the_helper_reads_nothing(engine: AsyncEngin
 async def test_nothing_is_left_behind_for_the_next_transaction_on_the_connection(
     engine: AsyncEngine,
 ) -> None:
-    async with as_user(engine, STOREFRONT, statement_timeout_ms=500) as connection:
+    async with as_user(
+        engine, STOREFRONT, capabilities=READ, statement_timeout_ms=500
+    ) as connection:
         used = await scalar(connection, "SELECT pg_backend_pid()")
         assert await scalar(connection, "SELECT count(*) FROM remitops.documents") == 1
 
@@ -107,7 +119,9 @@ async def test_nothing_is_left_behind_for_the_next_transaction_on_the_connection
 
 async def test_the_time_limit_stops_a_slow_query(engine: AsyncEngine) -> None:
     with pytest.raises(exc.OperationalError) as stopped:
-        async with as_user(engine, STOREFRONT, statement_timeout_ms=200) as connection:
+        async with as_user(
+            engine, STOREFRONT, capabilities=READ, statement_timeout_ms=200
+        ) as connection:
             await connection.execute(text("SELECT pg_sleep(5)"))
 
     assert isinstance(stopped.value.orig, psycopg.errors.QueryCanceled)
@@ -116,7 +130,9 @@ async def test_the_time_limit_stops_a_slow_query(engine: AsyncEngine) -> None:
 async def test_a_failed_block_is_rolled_back(engine: AsyncEngine) -> None:
     # The audit log is the one table the application may write today: it shows what was kept.
     with pytest.raises(RuntimeError):
-        async with as_user(engine, STOREFRONT, statement_timeout_ms=TIMEOUT_MS) as connection:
+        async with as_user(
+            engine, STOREFRONT, capabilities=READ, statement_timeout_ms=TIMEOUT_MS
+        ) as connection:
             await connection.execute(
                 text(
                     "INSERT INTO remitops.audit_log (event, subject, details)"

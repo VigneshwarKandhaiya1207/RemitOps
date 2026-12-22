@@ -1,8 +1,8 @@
 """Who is asking, as Postgres hears it: the settings every row-level security rule compares with.
 
-Roles and teams reach Postgres as one comma-separated list, so a name containing a comma would
-become two names. Such a name is refused, never trimmed or dropped: a request on behalf of an
-identity the code cannot state exactly does not reach the database at all.
+Roles, teams and capabilities reach Postgres as comma-separated lists, so a name containing a
+comma would become two names. Such a name is refused, never trimmed or dropped: a request on
+behalf of an identity the code cannot state exactly does not reach the database at all.
 """
 
 import ast
@@ -26,14 +26,19 @@ class Asker:
     teams: frozenset[str] = field(default_factory=lambda: frozenset({"storefront", "payments"}))
 
 
+# What effective() allows: computed from the policy by the caller, and passed alongside the user.
+CAPABILITIES = frozenset({"runbook.read", "chat.use"})
+
+
 # --- The settings ------------------------------------------------------------------------------
 
 
-def test_the_settings_name_the_user_their_roles_their_teams_and_the_time_limit() -> None:
-    assert rls_settings(Asker(), statement_timeout_ms=15_000) == {
+def test_the_settings_name_the_user_what_they_may_do_and_the_time_limit() -> None:
+    assert rls_settings(Asker(), capabilities=CAPABILITIES, statement_timeout_ms=15_000) == {
         "subject": "rhea-subject",
         "roles": "responder,viewer",
         "teams": "payments,storefront",
+        "capabilities": "chat.use,runbook.read",
         "timeout": "15000ms",
     }
 
@@ -42,36 +47,56 @@ def test_roles_and_teams_are_always_in_the_same_order() -> None:
     # Sorted, so the same user always produces the same settings, whatever order the set gives.
     many = Asker(roles=frozenset({"viewer", "auditor", "responder"}))
 
-    assert rls_settings(many, statement_timeout_ms=100)["roles"] == "auditor,responder,viewer"
+    settings = rls_settings(many, capabilities=CAPABILITIES, statement_timeout_ms=100)
+
+    assert settings["roles"] == "auditor,responder,viewer"
 
 
-def test_a_user_without_roles_or_teams_is_stated_as_having_none() -> None:
+def test_a_user_without_roles_teams_or_capabilities_is_stated_as_having_none() -> None:
     # An empty list, which matches no rule; never a missing setting, which a rule might misread.
-    settings = rls_settings(Asker(roles=frozenset(), teams=frozenset()), statement_timeout_ms=100)
+    nobody = Asker(roles=frozenset(), teams=frozenset())
 
-    assert (settings["roles"], settings["teams"]) == ("", "")
+    settings = rls_settings(nobody, capabilities=frozenset(), statement_timeout_ms=100)
+
+    assert (settings["roles"], settings["teams"], settings["capabilities"]) == ("", "", "")
 
 
 @pytest.mark.parametrize(
-    "asker",
+    ("asker", "capabilities"),
     [
-        Asker(subject=""),
-        Asker(roles=frozenset({"responder,admin"})),
-        Asker(teams=frozenset({"payments,platform"})),
-        Asker(roles=frozenset({""})),
-        Asker(teams=frozenset({""})),
+        (Asker(subject=""), CAPABILITIES),
+        (Asker(roles=frozenset({"responder,admin"})), CAPABILITIES),
+        (Asker(teams=frozenset({"payments,platform"})), CAPABILITIES),
+        (Asker(roles=frozenset({""})), CAPABILITIES),
+        (Asker(teams=frozenset({""})), CAPABILITIES),
+        (Asker(), frozenset({"runbook.read,audit.read"})),
+        (Asker(), frozenset({""})),
     ],
-    ids=["no-subject", "comma-in-a-role", "comma-in-a-team", "empty-role", "empty-team"],
+    ids=[
+        "no-subject",
+        "comma-in-a-role",
+        "comma-in-a-team",
+        "empty-role",
+        "empty-team",
+        "comma-in-a-capability",
+        "empty-capability",
+    ],
 )
-def test_an_identity_that_cannot_be_stated_exactly_is_refused(asker: Asker) -> None:
+def test_an_identity_that_cannot_be_stated_exactly_is_refused(
+    asker: Asker, capabilities: frozenset[str]
+) -> None:
     with pytest.raises(InvalidAskerError):
-        rls_settings(asker, statement_timeout_ms=15_000)
+        rls_settings(asker, capabilities=capabilities, statement_timeout_ms=15_000)
 
 
 def test_the_refusal_does_not_repeat_the_names() -> None:
     # Errors end up in logs; the offending value is not copied there.
     with pytest.raises(InvalidAskerError) as refused:
-        rls_settings(Asker(teams=frozenset({"payments,platform"})), statement_timeout_ms=100)
+        rls_settings(
+            Asker(teams=frozenset({"payments,platform"})),
+            capabilities=CAPABILITIES,
+            statement_timeout_ms=100,
+        )
 
     assert "payments" not in str(refused.value)
 
@@ -90,7 +115,9 @@ async def test_a_refused_identity_never_reaches_the_database() -> None:
     engine: Any = NoDatabase()
 
     with pytest.raises(InvalidAskerError):
-        async with as_user(engine, Asker(subject=""), statement_timeout_ms=100):
+        async with as_user(
+            engine, Asker(subject=""), capabilities=CAPABILITIES, statement_timeout_ms=100
+        ):
             pass
 
 

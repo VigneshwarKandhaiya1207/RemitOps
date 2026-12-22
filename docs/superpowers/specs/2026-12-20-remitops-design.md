@@ -377,7 +377,7 @@ patterns:                                   # the only extracted triples accepte
 
 1. For each redacted chunk, run the `neo4j-graphrag` `LLMEntityRelationExtractor` with the ontology passed as its schema (node types, relationship types, patterns) and structured output enabled.
 2. **We do not use the SDK's writer.** Its output is converted to triples and checked by our deterministic validator: node and relationship types must exist in the ontology, the triple's pattern must be listed, CMDB and application relationship types are rejected, and names are length- and character-checked.
-3. Entity resolution: names are matched to CMDB services and components through a deterministic alias table. Unmatched names stay as extracted nodes, keyed by `(type, normalised name)`.
+3. Entity resolution: names are matched to CMDB services and components through a deterministic alias table, kept as a reviewed `ontology/glossary.yaml` (for example `checkout`, `cart service` and `checkout-api` for one service), like a SKOS glossary but in the same YAML as the ontology. Loading fails if one alias names two entities. Unmatched names stay as extracted nodes, keyed by `(type, normalised name)`.
 4. The accepted and rejected triples are stored in `kg_extractions` with the chunk ID, ontology version and extractor model. Rejections are counted in `remitops_kg_triples_rejected_total{reason}`.
 
 **Projection.** Postgres triggers on `services`, `service_dependencies`, `documents`, `chunks`, `document_services` and `kg_extractions` write to `graph_outbox` in the same transaction. The projector worker reads the outbox in order and applies idempotent `MERGE` and `DELETE` statements in a write session, marks rows processed, and at the end of each batch bumps `corpus_state.generation`. Every extracted relationship carries `source_chunk_ids`; when a chunk is deleted its IDs are removed, and a relationship or extracted node with no remaining sources is deleted. `remitops graph rebuild` wipes the graph and replays it from Postgres, so the graph is always reproducible without re-running extraction.
@@ -426,35 +426,40 @@ An extracted entity's name is shown to the model only if at least one of its `so
 
 **Roles.** `remitops_migrator` owns the `remitops` schema and runs Alembic. `remitops_app` has only the grants it needs: no DDL, no UPDATE or DELETE on `audit_log`, and it is not the table owner, so RLS always applies to it (`FORCE ROW LEVEL SECURITY` is also set).
 
-**RLS context.** Every transaction on behalf of a user goes through `as_user(engine, user, statement_timeout_ms=...)` in `remitops/core/db.py`, which starts it with:
+**RLS context.** Every transaction on behalf of a user goes through `as_user(engine, user, capabilities=..., statement_timeout_ms=...)` in `remitops/core/db.py`, which starts it with:
 
 ```sql
 SELECT set_config('remitops.subject', :subject, true),
        set_config('remitops.roles',   :roles_csv, true),
        set_config('remitops.teams',   :teams_csv, true),
+       set_config('remitops.capabilities', :capabilities_csv, true),
        set_config('statement_timeout', :timeout, true);
 ```
 
 The third argument `true` makes the settings transaction-local, which is what makes this safe behind a transaction-pooling connection pooler: an integration test reuses one connection and finds nothing left behind. A transaction with no settings sees nothing, because every policy compares against them.
 
-- Roles and teams are sent sorted, as comma-separated lists. A subject that is empty, or a role or team name that is empty or contains a comma, raises `InvalidAskerError` before any connection is taken: a comma would turn one name into two.
+- Roles, teams and capabilities are sent sorted, as comma-separated lists. The capabilities are the caller's `effective()` grant, a required argument. A subject that is empty, or a role, team or capability name that is empty or contains a comma, raises `InvalidAskerError` before any connection is taken: a comma would turn one name into two.
 - `user` is anything with `subject`, `roles` and `teams` (a `Principal` fits), because `core` imports nothing above it.
 - The few places that open a transaction directly use only tables without row-level security, or run before anyone signs in: the audit log and its verifier, the policy versions, the readiness check and the bootstrap. A unit test reads the source and fails if that list changes, either way, so a new direct connection is a decision a reviewer sees.
 
-**Example policy** (chunks, through their document):
+**Knowledge policies** (migration `0005`). The rules form a chain, so the check that names a reader exists once:
 
 ```sql
+CREATE POLICY document_acl_read ON document_acl FOR SELECT TO remitops_app USING (
+  'runbook.read' = ANY (string_to_array(current_setting('remitops.capabilities', true), ','))
+  AND (   (grantee_type = 'team'      AND grantee = ANY (string_to_array(current_setting('remitops.teams', true), ',')))
+       OR (grantee_type = 'role'      AND grantee = ANY (string_to_array(current_setting('remitops.roles', true), ',')))
+       OR (grantee_type = 'principal' AND grantee = current_setting('remitops.subject', true)))
+);
+CREATE POLICY documents_read ON documents FOR SELECT TO remitops_app USING (
+  EXISTS (SELECT 1 FROM document_acl a WHERE a.document_id = documents.id)
+);
 CREATE POLICY chunks_read ON chunks FOR SELECT TO remitops_app USING (
-  EXISTS (
-    SELECT 1 FROM document_acl a
-    WHERE a.document_id = chunks.document_id AND (
-         (a.grantee_type = 'team'      AND a.grantee = ANY (string_to_array(current_setting('remitops.teams', true), ',')))
-      OR (a.grantee_type = 'role'      AND a.grantee = ANY (string_to_array(current_setting('remitops.roles', true), ',')))
-      OR (a.grantee_type = 'principal' AND a.grantee = current_setting('remitops.subject', true))
-    )
-  )
+  EXISTS (SELECT 1 FROM documents d WHERE d.id = chunks.document_id)
 );
 ```
+
+A subquery inside a policy is itself filtered by row-level security, which is what makes the chain work; `FORCE ROW LEVEL SECURITY` keeps the owner from stepping around it. A user sees only the access entries that name them, so they never learn which other teams may read a document. `remitops.capabilities` is what `effective()` allows, so Postgres applies the same result as the code: an admin who also holds another role, or an agent whose ceiling leaves out `runbook.read`, reads nothing. Only reading has rules, and the application's INSERT, UPDATE and DELETE on these tables are revoked, so a write fails loudly instead of changing nothing; who may write is decided with ingestion (S2-5). Integration tests check every demo user's documents and chunks, written out in full.
 
 Similar policies cover incidents (team of the service), conversations and messages (owner only), proposed actions and approvals (team scope, plus approver roles), and audit tables (auditor and admin only).
 
@@ -509,7 +514,7 @@ triage → gather_evidence → evidence_gate ─(insufficient)→ escalate → E
 
 ### 9.3 Actions
 
-`ProposedAction(action_type, target_service, params, rationale, cited_chunk_ids)`. `decide_action` returns `deny | auto | approval(required_role)`. The executor:
+`ProposedAction(action_type, target_service, params, rationale, cited_chunk_ids)`. `decide_action` returns `deny(rule, reason) | auto | approval(required_role)`. A denial names the rule it broke, so the agent can propose something else within the run's budget; code decides every proposal again. The executor:
 
 1. Re-loads the action and re-runs `decide_action` and `can_approve` with the current policy.
 2. Inserts `action_executions` with `idempotency_key = sha256(action_id + attempt_scope)` using `ON CONFLICT DO NOTHING`. If nothing was inserted, the action already ran: return the stored result.

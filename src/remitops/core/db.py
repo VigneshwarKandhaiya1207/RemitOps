@@ -50,6 +50,7 @@ SET_CONTEXT = text(
     "SELECT set_config('remitops.subject', :subject, true),"
     " set_config('remitops.roles', :roles, true),"
     " set_config('remitops.teams', :teams, true),"
+    " set_config('remitops.capabilities', :capabilities, true),"
     " set_config('statement_timeout', :timeout, true)"
 )
 
@@ -80,27 +81,40 @@ def _listed(kind: str, names: AbstractSet[str]) -> str:
     return ",".join(sorted(names))
 
 
-def rls_settings(user: Asker, *, statement_timeout_ms: int) -> dict[str, str]:
-    """The settings every row-level security rule compares with. Raises InvalidAskerError."""
+def rls_settings(
+    user: Asker, *, capabilities: AbstractSet[str], statement_timeout_ms: int
+) -> dict[str, str]:
+    """The settings every row-level security rule compares with. Raises InvalidAskerError.
+
+    capabilities is what effective() allows this user, or this user through an agent: the rules
+    apply the same result as the code, so an admin who also holds another role still reads nothing.
+    """
     if not user.subject:
         raise InvalidAskerError("the subject is empty")
     return {
         "subject": user.subject,
         "roles": _listed("role", user.roles),
         "teams": _listed("team", user.teams),
+        "capabilities": _listed("capability", capabilities),
         "timeout": f"{statement_timeout_ms}ms",
     }
 
 
 @asynccontextmanager
 async def as_user(
-    engine: AsyncEngine, user: Asker, *, statement_timeout_ms: int
+    engine: AsyncEngine,
+    user: Asker,
+    *,
+    capabilities: AbstractSet[str],
+    statement_timeout_ms: int,
 ) -> AsyncIterator[AsyncConnection]:
     """One transaction on behalf of user: committed if the block ends normally, else rolled back.
 
     The identity is checked before any connection is taken from the pool.
     """
-    settings = rls_settings(user, statement_timeout_ms=statement_timeout_ms)
+    settings = rls_settings(
+        user, capabilities=capabilities, statement_timeout_ms=statement_timeout_ms
+    )
     async with engine.begin() as connection:
         await connection.execute(SET_CONTEXT, settings)
         yield connection

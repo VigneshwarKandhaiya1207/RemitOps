@@ -1,8 +1,8 @@
-"""The knowledge tables against a real Postgres: what they hold, and that nobody reads them yet.
+"""The knowledge tables against a real Postgres: what they hold, and who reads them by default.
 
-Row-level security is on and forced, with no rules: until S2-3 adds them, the application reads
-nothing, and neither does the tables' owner. A forgotten rule means nobody sees a document, never
-that everybody does. The test administrator is a superuser, who is never subject to row-level
+Row-level security is on and forced. Its rules (tested per user in test_rls_policies.py) compare
+each row with who is asking, so a connection that never says reads nothing, and neither does the
+tables' owner. The test administrator is a superuser, who is never subject to row-level
 security: that is how these tests put rows in.
 """
 
@@ -92,7 +92,7 @@ def test_row_level_security_is_forced_on_every_table_with_content(
 
 
 @pytest.mark.parametrize("role", [APP_ROLE, MIGRATOR_ROLE], ids=["application", "owner"])
-def test_without_rules_nobody_reads_any_content(
+def test_without_saying_who_is_asking_nobody_reads_any_content(
     admin: Conn, migrated: BootstrapSettings, role: str
 ) -> None:
     add_runbook(admin)
@@ -103,9 +103,7 @@ def test_without_rules_nobody_reads_any_content(
             assert count(connection, table) == 0, table
 
 
-def test_without_rules_the_application_cannot_add_a_document(
-    admin: Conn, migrated: BootstrapSettings
-) -> None:
+def test_the_application_cannot_add_a_document(admin: Conn, migrated: BootstrapSettings) -> None:
     add_runbook(admin)
     source = admin.execute("SELECT id FROM remitops.sources").fetchone()
     assert source is not None
