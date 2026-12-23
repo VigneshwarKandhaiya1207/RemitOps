@@ -8,11 +8,11 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
+from remitops.core.strict_yaml import load_strict
 from remitops.harness.policy import Policy
 
 
@@ -30,30 +30,11 @@ class LoadedPolicy:
 def load_policy(path: Path) -> LoadedPolicy:
     try:
         text = path.read_text(encoding="utf-8")
-        policy = Policy.model_validate(yaml.load(text, Loader=_StrictLoader))  # noqa: S506
+        policy = Policy.model_validate(load_strict(text))
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValidationError) as error:
         raise PolicyError(f"{path}: {error}") from error
     content = _fixed_form(policy)
     return LoadedPolicy(policy, content, hashlib.sha256(content.encode()).hexdigest())
-
-
-class _StrictLoader(yaml.SafeLoader):
-    """Plain data only, like SafeLoader, and no entry twice.
-
-    YAML libraries keep the last of two equal entries without a word, so a reviewer could read
-    one rule while the code uses another.
-    """
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        seen: set[str] = set()
-        for key, _ in node.value:
-            if not isinstance(key, yaml.ScalarNode):
-                continue
-            if key.value in seen:
-                line = key.start_mark.line + 1
-                raise yaml.YAMLError(f"duplicate entry {key.value!r} in line {line}")
-            seen.add(key.value)
-        return super().construct_mapping(node, deep=deep)
 
 
 def _fixed_form(policy: Policy) -> str:

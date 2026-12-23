@@ -1,0 +1,50 @@
+# Where RemitOps may take documents from. Nothing else is ever fetched.
+#
+# Read by code, never by a model. The file is checked before it is used
+# (src/remitops/knowledge/sources.py), and every source is pinned by
+# tests/unit/knowledge/test_sources_yaml.py, so a change here needs a change there.
+#
+# - commit: a full commit, never a branch or a tag, which can move.
+# - licence: an SPDX identifier from the allow-list; open-source sources only.
+# - readers: who may read the documents, written into document_acl. Admin manages and does not
+#   read, so it is never a reader.
+#
+# After a change, write SOURCES.md again:
+#   uv run python -m remitops.knowledge.sources > SOURCES.md
+
+sources:
+  - name: openshift-runbooks
+    kind: open_source
+    repository: openshift/runbooks
+    commit: dbe71e8ede3341f9db8714a91b4e6a04d587b527
+    folder: alerts
+    licence: Apache-2.0
+    attribution: OpenShift alert runbooks, from openshift/runbooks, by its contributors.
+    owner_team: platform
+    classification: public
+    readers:
+      roles: [viewer, responder, service_owner, change_approver, auditor]
+
+  - name: prometheus-operator-runbooks
+    kind: open_source
+    repository: prometheus-operator/runbooks
+    commit: a685d14cf5128bb30e2bf935c3983decd772d885
+    folder: content/runbooks
+    licence: Apache-2.0
+    attribution: Prometheus alert runbooks, from prometheus-operator/runbooks, by its contributors.
+    owner_team: platform
+    classification: public
+    readers:
+      roles: [viewer, responder, service_owner, change_approver, auditor]
+
+  - name: kubernetes-debugging
+    kind: open_source
+    repository: kubernetes/website
+    commit: 1f2ee10414166b51c494e4a6fb90a74056c2b455
+    folder: content/en/docs/tasks/debug
+    licence: CC-BY-4.0
+    attribution: Kubernetes documentation, debugging tasks, © The Kubernetes Authors.
+    owner_team: platform
+    classification: public
+    readers:
+      roles: [viewer, responder, service_owner, change_approver, auditor]
