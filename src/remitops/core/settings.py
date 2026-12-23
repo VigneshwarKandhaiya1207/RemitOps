@@ -25,10 +25,12 @@ class DatabaseSettings(_Group):
     # Only Alembic needs the migrator, which owns the schema. Processes that do not migrate (the
     # API, workers) are started without it, so they never hold the schema owner's credentials.
     migrator_url: SecretStr | None = None
+    # Only the bulk worker writes runbooks, as remitops_ingest; nothing else is given its URL.
+    ingest_url: SecretStr | None = None
     pool_size: int = Field(default=5, ge=1, le=50)
     statement_timeout_ms: int = Field(default=15_000, ge=100)
 
-    @field_validator("app_url", "migrator_url")
+    @field_validator("app_url", "migrator_url", "ingest_url")
     @classmethod
     def _psycopg_driver(cls, value: SecretStr | None) -> SecretStr | None:
         if value is not None and not value.get_secret_value().startswith("postgresql+psycopg://"):
@@ -43,6 +45,15 @@ class DatabaseSettings(_Group):
                 "and need its URL"
             )
         return self.migrator_url
+
+    def require_ingest_url(self) -> SecretStr:
+        """The ingest role's URL, for code that writes runbooks. Fails naming the variable."""
+        if self.ingest_url is None:
+            raise RuntimeError(
+                "REMITOPS_DB__INGEST_URL is not set: runbooks are written as remitops_ingest, "
+                "by the bulk worker only"
+            )
+        return self.ingest_url
 
 
 class RedisSettings(_Group):

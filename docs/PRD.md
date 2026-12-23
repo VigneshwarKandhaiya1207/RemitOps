@@ -167,7 +167,7 @@ Priority: **P0** is required for v1. **P1** is planned for v1 if time allows. **
 | AUTHZ-5 | **Layer 3, tool execution:** a `wrap_tool_call` middleware re-checks policy at call time. A denied call returns a fixed refusal message, writes an audit event and increments a metric. | P0 |
 | AUTHZ-6 | **Layer 4, data:** tools check ownership, and Postgres row-level security filters every query using per-request `SET LOCAL` settings (`remitops.subject`, `remitops.roles`, `remitops.teams`, and `remitops.capabilities` from the same policy decision the code uses). | P0 |
 | AUTHZ-7 | Identity travels in LangGraph state and request context, never in the prompt. | P0 |
-| AUTHZ-8 | The application connects as a non-owner database role (`remitops_app`) so RLS cannot be bypassed. Migrations run as a separate role (`remitops_migrator`). | P0 |
+| AUTHZ-8 | The application connects as a non-owner database role (`remitops_app`) so RLS cannot be bypassed. Migrations run as a separate role (`remitops_migrator`). Only ingestion writes runbooks, as `remitops_ingest`, which can reach nothing else. | P0 |
 | AUTHZ-9 | Policy changes are reloaded without a restart and take effect on the next model call. | P1 |
 | AUTHZ-10 | RemitOps data is unreachable through the hosting platform's own APIs. All objects live in a dedicated `remitops` schema with no grants to Supabase's `anon`, `authenticated` or `service_role` roles, the schema is not exposed to the Data API, and a test proves the `anon` role can read nothing (ADR-0003). | P0 |
 

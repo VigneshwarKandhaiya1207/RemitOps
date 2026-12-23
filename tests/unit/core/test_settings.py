@@ -115,6 +115,25 @@ def test_migrator_url_is_still_validated_when_set(env: pytest.MonkeyPatch) -> No
         load()
 
 
+def test_ingest_url_is_optional_for_processes_that_do_not_ingest(env: pytest.MonkeyPatch) -> None:
+    # Only the bulk worker holds the credentials that write runbooks.
+    assert load().db.ingest_url is None
+
+
+def test_requiring_a_missing_ingest_url_names_the_variable(env: pytest.MonkeyPatch) -> None:
+    with pytest.raises(RuntimeError, match="REMITOPS_DB__INGEST_URL is not set"):
+        load().db.require_ingest_url()
+
+
+def test_ingest_url_is_loaded_and_validated_when_set(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_DB__INGEST_URL", "postgresql+psycopg://remitops_ingest:pw@localhost/db")
+    assert load().db.require_ingest_url().get_secret_value().endswith("@localhost/db")
+
+    env.setenv("REMITOPS_DB__INGEST_URL", "postgresql://remitops_ingest:pw@localhost/db")
+    with pytest.raises(ValidationError, match=r"postgresql\+psycopg://"):
+        load()
+
+
 # --- Sessions --------------------------------------------------------------------------------
 
 # 43 base64url characters: exactly 32 bytes, as secrets.token_urlsafe(32) produces.

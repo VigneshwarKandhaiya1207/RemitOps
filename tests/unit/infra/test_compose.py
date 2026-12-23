@@ -140,3 +140,25 @@ def test_flower_runs_from_the_api_image_under_its_prefix_watching_the_workers_br
         "--port=5555",
     ]
     assert "environment" not in flower
+
+
+# --- Who may write runbooks --------------------------------------------------------------------
+
+
+def test_only_the_bulk_worker_holds_the_ingestion_credentials() -> None:
+    holders = {name for name in services() if "REMITOPS_DB__INGEST_URL" in environment(name)}
+
+    assert holders == {"worker-bulk"}
+    assert "environment" not in observability()["flower"]
+
+
+def test_the_bulk_worker_connects_as_the_ingestion_role() -> None:
+    url = environment("worker-bulk")["REMITOPS_DB__INGEST_URL"]
+
+    role = "remitops_ingest:${REMITOPS_BOOTSTRAP_INGEST_PASSWORD"
+    assert url.startswith(f"postgresql+psycopg://{role}")
+    assert url.endswith("@postgres:5432/postgres")
+
+
+def test_setup_creates_the_ingestion_role() -> None:
+    assert "REMITOPS_BOOTSTRAP_INGEST_PASSWORD" in environment("setup")
