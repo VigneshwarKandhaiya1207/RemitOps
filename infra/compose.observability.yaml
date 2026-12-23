@@ -34,6 +34,23 @@ services:
     depends_on:
       jaeger-volume-init: { condition: service_completed_successfully }
 
+  # Flower: live queues, workers and tasks, at https://remitops.localhost/ops/flower/ for admin
+  # only (Traefik asks the API first) and read-only. No published port. It needs only the broker,
+  # so it holds no database password, graph password or sign-in secret.
+  flower:
+    image: remitops-api:dev
+    command: ["celery", "--broker=redis://redis-core:6379/0", "flower",
+              "--url_prefix=ops/flower", "--port=5555"]
+    # The image's own check calls the API's port; Flower answers on its own.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5555/ops/flower/healthcheck', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      redis-core: { condition: service_healthy }
+
   # Merged into the API defined in compose.yaml: switch telemetry on, send to the Collector.
   api:
     environment:

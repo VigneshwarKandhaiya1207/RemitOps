@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 import yaml
 
+from remitops.core.settings import SessionSettings
+
 TRAEFIK_DIR = Path(__file__).resolve().parents[3] / "infra" / "traefik"
 APP_HOST = "remitops.localhost"
 IDP_HOST = "auth.remitops.localhost"
@@ -40,10 +42,14 @@ def dynamic() -> dict[str, Any]:
     return _load("dynamic.yaml")
 
 
+ROUTERS = {APP_HOST: "app", IDP_HOST: "identity"}
+
+
 def router(host: str) -> dict[str, Any]:
-    matches = [r for r in dynamic()["http"]["routers"].values() if f"Host(`{host}`)" in r["rule"]]
-    assert len(matches) == 1, f"expected exactly one router for {host}"
-    return matches[0]
+    """The main router for this host. Flower has its own, on the app's host (see below)."""
+    found: dict[str, Any] = dynamic()["http"]["routers"][ROUTERS[host]]
+    assert f"Host(`{host}`)" in found["rule"]
+    return found
 
 
 def middleware(name: str) -> dict[str, Any]:
@@ -126,7 +132,8 @@ def test_both_hosts_are_served_over_https_only() -> None:
 def test_internal_paths_are_not_routed_through_the_edge() -> None:
     # The health probes are for the operator; back-channel logout is for Keycloak.
     rule = router(APP_HOST)["rule"]
-    assert "!PathRegexp(`^/(healthz|readyz|auth/backchannel-logout)$`)" in rule
+    # /auth/verify is for Traefik itself, which calls the API inside Compose's network.
+    assert "!PathRegexp(`^/(healthz|readyz|auth/backchannel-logout|auth/verify)$`)" in rule
 
 
 def test_app_request_bodies_are_limited_to_one_megabyte() -> None:
@@ -186,8 +193,86 @@ def test_responses_do_not_reveal_the_server_software(host: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("service", "url"), [("api", "http://api:8000"), ("keycloak", "http://keycloak:8080")]
+    ("service", "url"),
+    [
+        ("api", "http://api:8000"),
+        ("keycloak", "http://keycloak:8080"),
+        ("flower", "http://flower:5555"),
+    ],
 )
 def test_services_point_at_the_internal_compose_addresses(service: str, url: str) -> None:
     servers = dynamic()["http"]["services"][service]["loadBalancer"]["servers"]
     assert servers == [{"url": url}]
+
+
+# --- Flower ------------------------------------------------------------------------------------
+#
+# On the app's host, because the session cookie is __Host-: the browser sends it to no other host,
+# so ForwardAuth would never see it. Read-only: only GET and HEAD reach Flower, so its buttons
+# that cancel tasks or stop workers get the API's 404 instead.
+
+
+def flower() -> dict[str, Any]:
+    found: dict[str, Any] = dynamic()["http"]["routers"]["flower"]
+    return found
+
+
+def test_the_only_routers_are_the_app_keycloak_and_flower() -> None:
+    assert set(dynamic()["http"]["routers"]) == {"app", "identity", "flower"}
+
+
+def test_flower_is_reached_only_by_reading_requests_under_its_prefix() -> None:
+    assert flower()["rule"] == (
+        f"Host(`{APP_HOST}`) && PathPrefix(`/ops/flower`) && (Method(`GET`) || Method(`HEAD`))"
+    )
+    assert flower()["entryPoints"] == ["websecure"]
+    assert "tls" in flower()
+    assert flower()["service"] == "flower"
+
+
+def test_flower_requests_go_to_flower_not_to_the_app() -> None:
+    # Traefik tries the router with the longest rule first, unless a priority says otherwise. The
+    # app's rule is longer, so without a priority it would take every Flower request.
+    app = router(APP_HOST)
+
+    assert flower()["priority"] > app.get("priority", len(app["rule"]))
+
+
+def test_every_flower_request_is_checked_by_the_api_first() -> None:
+    assert flower()["middlewares"][0] == "flower-auth"
+    auth = middleware("flower-auth")["forwardAuth"]
+    assert auth["address"] == "http://api:8000/auth/verify?capability=admin.workers"
+
+
+def test_a_refreshed_session_reaches_the_browser() -> None:
+    # A check that refreshes the session gives it a new ID: without its cookie, the browser would
+    # keep the old one and be signed out. The name must be the one the API sets.
+    auth = middleware("flower-auth")["forwardAuth"]
+    cookie = SessionSettings.model_fields["cookie_name"].default
+
+    assert auth["addAuthCookiesToResponse"] == [cookie]
+
+
+def test_the_way_to_sign_in_stays_on_this_site() -> None:
+    # Otherwise Traefik prefixes the API's redirect with the API's own address, http://api:8000.
+    assert middleware("flower-auth")["forwardAuth"]["preserveLocationHeader"] is True
+
+
+def test_the_api_is_not_told_to_trust_forwarded_headers_from_the_browser() -> None:
+    auth = middleware("flower-auth")["forwardAuth"]
+
+    assert auth.get("trustForwardHeader", False) is False
+    assert auth.get("forwardBody", False) is False
+
+
+def test_flower_pages_cannot_be_framed_and_name_no_server() -> None:
+    names = flower()["middlewares"]
+    found = [middleware(n)["headers"] for n in names if "headers" in middleware(n)]
+    assert len(found) == 1
+    headers = found[0]
+
+    assert headers["stsSeconds"] == ONE_YEAR
+    assert headers["frameDeny"] is True
+    assert headers["contentTypeNosniff"] is True
+    assert headers["referrerPolicy"] == "no-referrer"
+    assert headers["customResponseHeaders"] == {"Server": "", "X-Powered-By": ""}

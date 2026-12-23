@@ -1,7 +1,8 @@
 # Traefik dynamic configuration: routes, security headers and TLS.
 #
-#   https://remitops.localhost       -> the API (and, later, the web app)
-#   https://auth.remitops.localhost  -> Keycloak
+#   https://remitops.localhost             -> the API (and, later, the web app)
+#   https://remitops.localhost/ops/flower  -> Flower, for admin only and read-only
+#   https://auth.remitops.localhost        -> Keycloak
 #
 # TLS ends here; the services behind it are reached over Compose's internal network and are not
 # published. Checked by tests/unit/infra/test_edge.py.
@@ -9,13 +10,27 @@
 http:
   routers:
     # Health probes report internal state, so they are not public: they answer only on the
-    # operator port (127.0.0.1:8001). Back-channel logout is called by Keycloak, over Compose's
-    # network. Through the edge, all of them get a 404.
+    # operator port (127.0.0.1:8001). Back-channel logout is called by Keycloak, and /auth/verify
+    # by Traefik itself, over Compose's network. Through the edge, all of them get a 404.
     app:
-      rule: "Host(`remitops.localhost`) && !PathRegexp(`^/(healthz|readyz|auth/backchannel-logout)$`)"
+      rule: "Host(`remitops.localhost`) && !PathRegexp(`^/(healthz|readyz|auth/backchannel-logout|auth/verify)$`)"
       entryPoints: [websecure]
       service: api
       middlewares: [app-headers, app-body-limit]
+      tls: {}
+
+    # Flower (observability overlay). On the app's host, because the session cookie is __Host-:
+    # the browser sends it to no other host. The API checks every request first. Only GET and
+    # HEAD match, so Flower's buttons that cancel tasks or stop workers reach the API instead,
+    # which has no such route. Without the overlay, an admin gets a 502 here.
+    # Traefik tries the longest rule first unless told otherwise, and the app's rule is longer:
+    # without this priority, the app router would take every Flower request.
+    flower:
+      rule: "Host(`remitops.localhost`) && PathPrefix(`/ops/flower`) && (Method(`GET`) || Method(`HEAD`))"
+      priority: 1000
+      entryPoints: [websecure]
+      service: flower
+      middlewares: [flower-auth, flower-headers]
       tls: {}
 
     identity:
@@ -48,6 +63,28 @@ http:
       buffering:
         maxRequestBodyBytes: 1048576
 
+    # Asks the API before every Flower request. preserveLocationHeader keeps the API's redirect to
+    # sign in on this site; without it Traefik would point it at http://api:8000. A refresh gives
+    # the session a new ID, and its cookie must reach the browser.
+    flower-auth:
+      forwardAuth:
+        address: http://api:8000/auth/verify?capability=admin.workers
+        preserveLocationHeader: true
+        addAuthCookiesToResponse: [__Host-remitops_session]
+
+    # Flower's pages use their own scripts and styles, which our Content-Security-Policy would
+    # block; everything else still applies.
+    flower-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        frameDeny: true
+        contentTypeNosniff: true
+        referrerPolicy: no-referrer
+        customResponseHeaders:
+          Server: ""
+          X-Powered-By: ""
+
     # Keycloak sends its own Content-Security-Policy, made for its login pages; adding ours would
     # break them. Everything else still applies.
     identity-headers:
@@ -69,6 +106,10 @@ http:
       loadBalancer:
         servers:
           - url: http://keycloak:8080
+    flower:
+      loadBalancer:
+        servers:
+          - url: http://flower:5555
 
 tls:
   # Issued by the local CA (the certs service) for both host names; never committed.

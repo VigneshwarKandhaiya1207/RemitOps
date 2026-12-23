@@ -281,7 +281,7 @@ All guardrails are deterministic code. None is a prompt instruction.
 | OBS-2 | Jaeger for traces (its own UI), Prometheus for metrics, Loki for logs, Grafana for metric and log dashboards. Every signal goes through the OTel Collector, so a backend can be replaced without touching the application. Dashboards are provisioned from files in the repo. | P0 |
 | OBS-3 | Model calls produce GenAI spans with token and cost attributes. No prompt or response content is exported unless explicitly enabled. Attributes are PII-safe. | P0 |
 | OBS-4 | Dashboards cover: API SLOs, queue depth and task latency, agent outcomes, tool denials, guardrail triggers, evidence-gate abstentions, cache hit rate, pending approvals, cost per incident and per provider. | P0 |
-| OBS-5 | Flower shows live Celery queues and workers, behind authentication. | P0 |
+| OBS-5 | Flower shows live Celery queues and workers, read-only, to holders of `admin.workers` (admin) only, checked by the API before every request. | P0 |
 
 ### 7.12 Model providers (MDL)
 

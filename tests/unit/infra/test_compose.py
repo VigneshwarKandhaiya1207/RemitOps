@@ -22,6 +22,13 @@ def services() -> dict[str, Any]:
     return data
 
 
+@cache
+def observability() -> dict[str, Any]:
+    with (INFRA_DIR / "compose.observability.yaml").open(encoding="utf-8") as file:
+        data: dict[str, Any] = yaml.safe_load(file)["services"]
+    return data
+
+
 def environment(service: str) -> dict[str, str]:
     values: dict[str, str] = services()[service].get("environment", {})
     return values
@@ -102,3 +109,34 @@ def test_slow_starting_services_get_five_minutes_before_they_count_as_failed(
     healthcheck = services()[service]["healthcheck"]
 
     assert healthcheck["start_period"] == "300s"
+
+
+# --- Flower ----------------------------------------------------------------------------------
+
+
+def test_flower_runs_only_with_the_observability_overlay() -> None:
+    # About 70 MB: started with the other observability tools, not with every stack.
+    assert "flower" not in services()
+    assert "flower" in observability()
+
+
+def test_flower_is_reached_only_through_the_edge() -> None:
+    # No published port: Traefik, after the API's check, is the only way in.
+    assert "ports" not in observability()["flower"]
+
+
+def test_flower_runs_from_the_api_image_under_its_prefix_watching_the_workers_broker() -> None:
+    # Flower needs only the broker, not the application's settings: it holds no database
+    # password, no graph password and no sign-in secret.
+    flower = observability()["flower"]
+    broker = environment("api")["REMITOPS_REDIS__CORE_URL"]
+
+    assert flower["image"] == services()["api"]["image"]
+    assert flower["command"] == [
+        "celery",
+        f"--broker={broker}",
+        "flower",
+        "--url_prefix=ops/flower",
+        "--port=5555",
+    ]
+    assert "environment" not in flower

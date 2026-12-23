@@ -148,6 +148,9 @@ def test_unknown_or_wrong_values_are_refused(path: str, value: object) -> None:
             "roles/admin/approve", {"risks": ["low"], "scope": "any_service"}, id="admin-approves"
         ),
         pytest.param("roles/auditor/capabilities", ["admin.users"], id="another-role-administers"),
+        pytest.param(
+            "roles/responder/capabilities", ["admin.workers"], id="another-role-watches-workers"
+        ),
         pytest.param("agents/chat/capabilities", ["admin.policy"], id="agent-administers"),
         pytest.param("agents/workflow/approve", {"risks": ["low"]}, id="agent-approves"),
         pytest.param("autonomy/dev", "medium", id="medium-risk-runs-alone"),

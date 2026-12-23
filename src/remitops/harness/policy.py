@@ -26,6 +26,7 @@ Capability = Literal[
     "audit.read",
     "admin.users",
     "admin.policy",
+    "admin.workers",  # watching the background workers in Flower, read-only
 ]
 Risk = Literal["low", "medium", "high"]
 Scope = Literal["any_service", "owned_services"]
@@ -33,8 +34,8 @@ AgentKind = Literal["chat", "workflow"]
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 
 ADMIN = "admin"
-MANAGING: frozenset[Capability] = frozenset({"admin.users", "admin.policy"})
-ADMIN_MAY: frozenset[Capability] = frozenset({"admin.users", "admin.policy", "audit.read"})
+MANAGING: frozenset[Capability] = frozenset({"admin.users", "admin.policy", "admin.workers"})
+ADMIN_MAY: frozenset[Capability] = MANAGING | {"audit.read"}
 
 
 class _Rule(BaseModel):
