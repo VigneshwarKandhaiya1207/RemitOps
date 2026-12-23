@@ -10,15 +10,19 @@ from remitops.core.db_bootstrap import (
     APP_ROLE,
     EXTENSIONS,
     FORBIDDEN_ATTRIBUTES,
+    INGEST_ROLE,
     MIGRATOR_ROLE,
     SCHEMA,
     BootstrapError,
     BootstrapSettings,
     bootstrap,
 )
-from tests.integration.conftest import APP_PASSWORD, MIGRATOR_PASSWORD
+from tests.integration.conftest import APP_PASSWORD, INGEST_PASSWORD, MIGRATOR_PASSWORD
 
 pytestmark = pytest.mark.integration
+
+ROLES = (MIGRATOR_ROLE, APP_ROLE, INGEST_ROLE)
+PASSWORDS = {MIGRATOR_ROLE: MIGRATOR_PASSWORD, APP_ROLE: APP_PASSWORD, INGEST_ROLE: INGEST_PASSWORD}
 
 type Admin = psycopg.Connection[TupleRow]
 
@@ -40,17 +44,25 @@ def test_roles_can_log_in_and_have_no_special_attributes(
         sql.Identifier(name) for name in ("rolcanlogin", *FORBIDDEN_ATTRIBUTES)
     )
     query = sql.SQL("SELECT {} FROM pg_roles WHERE rolname = %s").format(columns)
-    for role in (MIGRATOR_ROLE, APP_ROLE):
+    for role in ROLES:
         row = admin.execute(query, (role,)).fetchone()
         assert row is not None
         can_login, *forbidden = row
         assert can_login is True
         assert not any(forbidden), role
 
-    member = admin.execute(
-        "SELECT pg_has_role(%s, %s, 'MEMBER')", (APP_ROLE, MIGRATOR_ROLE)
-    ).fetchone()
-    assert member == (False,)
+
+def test_no_role_can_act_as_another(admin: Admin, bootstrap_settings: BootstrapSettings) -> None:
+    # Otherwise the app could write runbooks, or ingestion could change the schema.
+    bootstrap(bootstrap_settings)
+
+    for role in ROLES:
+        for other in ROLES:
+            if role != other:
+                member = admin.execute(
+                    "SELECT pg_has_role(%s, %s, 'MEMBER')", (role, other)
+                ).fetchone()
+                assert member == (False,), (role, other)
 
 
 def test_schema_is_owned_by_the_migrator_and_extensions_are_installed(
@@ -71,12 +83,12 @@ def test_schema_is_owned_by_the_migrator_and_extensions_are_installed(
     assert sorted(installed) == sorted((name, "extensions") for name in EXTENSIONS)
 
 
-def test_both_roles_get_the_search_path_and_can_use_vectors(
+def test_every_role_gets_the_search_path_and_can_use_vectors(
     admin: Admin, bootstrap_settings: BootstrapSettings
 ) -> None:
     bootstrap(bootstrap_settings)
 
-    for role, password in ((MIGRATOR_ROLE, MIGRATOR_PASSWORD), (APP_ROLE, APP_PASSWORD)):
+    for role, password in PASSWORDS.items():
         with login(bootstrap_settings, role, password) as conn:
             assert conn.execute("SHOW search_path").fetchone() == ("remitops, extensions",)
             assert conn.execute("SELECT '[1,2,3]'::vector").fetchone() == ("[1,2,3]",)
@@ -103,7 +115,7 @@ def test_passwords_are_stored_as_scram_verifiers(
 ) -> None:
     bootstrap(bootstrap_settings)
 
-    for role in (MIGRATOR_ROLE, APP_ROLE):
+    for role in ROLES:
         row = admin.execute("SELECT rolpassword FROM pg_authid WHERE rolname = %s", (role,))
         stored = row.fetchone()
         assert stored is not None

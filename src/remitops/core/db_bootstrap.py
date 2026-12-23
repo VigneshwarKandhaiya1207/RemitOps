@@ -5,9 +5,12 @@ Prepares a database for RemitOps:
 - extensions vector and pgcrypto in a dedicated `extensions` schema, as Supabase keeps them;
 - role remitops_migrator, which owns schema remitops and runs Alembic;
 - role remitops_app, which the application connects as: not an owner, no special attributes;
-- search_path = remitops, extensions on both roles, because poolers reject it at connect time.
+- role remitops_ingest, which only the bulk worker connects as, to write runbooks: also not an
+  owner and without special attributes, and its rights come from migrations, table by table;
+- search_path = remitops, extensions on all three, because poolers reject it at connect time.
 
-Idempotent: a second run changes nothing except the two role passwords, which are set to the
+No role is a member of another, so none can act as another. Idempotent: a second run changes
+nothing except the role passwords, which are set to the
 values in the environment, so this is also how passwords are rotated. Passwords are turned into
 SCRAM-SHA-256 verifiers on the client: the server never receives them in clear text, so they
 cannot appear in its statement logs. Everything runs in one transaction: a failure changes
@@ -31,6 +34,8 @@ type Connection = psycopg.Connection[TupleRow]
 
 MIGRATOR_ROLE = "remitops_migrator"
 APP_ROLE = "remitops_app"
+INGEST_ROLE = "remitops_ingest"
+ROLES = (MIGRATOR_ROLE, APP_ROLE, INGEST_ROLE)
 SCHEMA = "remitops"
 EXTENSIONS_SCHEMA = "extensions"
 EXTENSIONS = ("vector", "pgcrypto")
@@ -66,6 +71,7 @@ class BootstrapSettings(BaseSettings):
     admin_url: SecretStr
     migrator_password: SecretStr
     app_password: SecretStr
+    ingest_password: SecretStr
 
     @field_validator("admin_url")
     @classmethod
@@ -74,7 +80,7 @@ class BootstrapSettings(BaseSettings):
             raise ValueError("the admin URL must start with postgresql+psycopg://")
         return value
 
-    @field_validator("migrator_password", "app_password")
+    @field_validator("migrator_password", "app_password", "ingest_password")
     @classmethod
     def _long_enough(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value()) < MIN_PASSWORD_LENGTH:
@@ -83,10 +89,19 @@ class BootstrapSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _passwords_differ(self) -> Self:
-        # With one shared password, the app's credentials would also log in as the schema owner.
-        if self.migrator_password.get_secret_value() == self.app_password.get_secret_value():
-            raise ValueError("the migrator and app passwords must differ")
+        # With a shared password, one role's credentials would also log in as the other: the app
+        # as the schema owner, or as the only role that may write runbooks.
+        passwords = [p.get_secret_value() for p in self.passwords().values()]
+        if len(set(passwords)) != len(passwords):
+            raise ValueError("the migrator, app and ingest passwords must differ")
         return self
+
+    def passwords(self) -> dict[str, SecretStr]:
+        return {
+            MIGRATOR_ROLE: self.migrator_password,
+            APP_ROLE: self.app_password,
+            INGEST_ROLE: self.ingest_password,
+        }
 
     def conninfo(self) -> str:
         """The admin URL in the form libpq expects (without SQLAlchemy's driver suffix)."""
@@ -101,13 +116,13 @@ def bootstrap(settings: BootstrapSettings) -> None:
         conn.transaction(),
     ):
         _ensure_extensions(conn)
-        _ensure_role(conn, MIGRATOR_ROLE, settings.migrator_password)
-        _ensure_role(conn, APP_ROLE, settings.app_password)
+        for role, password in settings.passwords().items():
+            _ensure_role(conn, role, password)
         _ensure_schema(conn)
-        for role in (MIGRATOR_ROLE, APP_ROLE):
+        for role in ROLES:
             _set_search_path(conn, role)
             _verify_least_privilege(conn, role)
-        _verify_app_cannot_act_as_migrator(conn)
+        _verify_no_role_can_act_as_another(conn)
 
 
 def _ensure_extensions(conn: Connection) -> None:
@@ -170,11 +185,15 @@ def _verify_least_privilege(conn: Connection, role: str) -> None:
         raise BootstrapError(f"role {role} has {', '.join(granted)}; RemitOps roles must not")
 
 
-def _verify_app_cannot_act_as_migrator(conn: Connection) -> None:
+def _verify_no_role_can_act_as_another(conn: Connection) -> None:
     query = "SELECT pg_has_role(%s, %s, 'MEMBER')"
-    row = conn.execute(query, (APP_ROLE, MIGRATOR_ROLE)).fetchone()
-    if row is None or row[0]:
-        raise BootstrapError(f"{APP_ROLE} is a member of {MIGRATOR_ROLE}; it must not be")
+    for role in ROLES:
+        for other in ROLES:
+            if role == other:
+                continue
+            row = conn.execute(query, (role, other)).fetchone()
+            if row is None or row[0]:
+                raise BootstrapError(f"{role} is a member of {other}; it must not be")
 
 
 def _is_superuser(conn: Connection) -> bool:
@@ -190,7 +209,7 @@ def _role_exists(conn: Connection, role: str) -> bool:
 def main() -> None:
     configure_logging("INFO")
     bootstrap(BootstrapSettings())
-    log.info("database_bootstrapped", schema=SCHEMA, roles=[MIGRATOR_ROLE, APP_ROLE])
+    log.info("database_bootstrapped", schema=SCHEMA, roles=list(ROLES))
 
 
 if __name__ == "__main__":

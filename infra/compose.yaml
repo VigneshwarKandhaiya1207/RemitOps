@@ -168,6 +168,7 @@ services:
       REMITOPS_BOOTSTRAP_ADMIN_URL: postgresql+psycopg://postgres:${POSTGRES_ADMIN_PASSWORD:?set in .env}@postgres:5432/postgres
       REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD: ${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}
       REMITOPS_BOOTSTRAP_APP_PASSWORD: ${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}
+      REMITOPS_BOOTSTRAP_INGEST_PASSWORD: ${REMITOPS_BOOTSTRAP_INGEST_PASSWORD:?set in .env}
     depends_on:
       postgres: { condition: service_healthy }
     restart: "no"
@@ -224,6 +225,8 @@ services:
     environment:
       <<: *remitops-env
       WORKER_NAME: bulk
+      # Ingestion runs here, so only this worker may write runbooks (remitops_ingest).
+      REMITOPS_DB__INGEST_URL: postgresql+psycopg://remitops_ingest:${REMITOPS_BOOTSTRAP_INGEST_PASSWORD:?set in .env}@postgres:5432/postgres
     healthcheck: *worker-healthcheck
     depends_on:
       setup: { condition: service_completed_successfully }
