@@ -23,6 +23,7 @@ dependencies = [
   "pyjwt[crypto]>=2.10",
   "pyyaml>=6.0",
   "celery[redis]>=5.7",
+  "flower>=2.2",
 ]
 
 [dependency-groups]

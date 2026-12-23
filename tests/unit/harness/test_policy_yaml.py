@@ -50,7 +50,10 @@ def policy() -> Policy:
             ),
         ),
         ("auditor", Role(capabilities=INVESTIGATE | {"audit.read"})),
-        ("admin", Role(capabilities={"audit.read", "admin.users", "admin.policy"})),
+        (
+            "admin",
+            Role(capabilities={"audit.read", "admin.users", "admin.policy", "admin.workers"}),
+        ),
     ],
 )
 def test_what_each_role_may_do(role: str, expected: Role) -> None:

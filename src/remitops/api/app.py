@@ -24,6 +24,7 @@ from remitops.api.logout import router as logout_router
 from remitops.api.permissions import check_declared
 from remitops.api.session import SessionCookieMiddleware
 from remitops.api.v1 import router as v1_router
+from remitops.api.verify import router as verify_router
 from remitops.audit.log import AuditTrail, DatabaseAuditTrail
 from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
@@ -97,6 +98,7 @@ def create_app(
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(logout_router)
+    app.include_router(verify_router)
     app.include_router(v1_router)
     check_declared(app.routes)
     app.add_middleware(SessionCookieMiddleware)

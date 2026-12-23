@@ -89,7 +89,7 @@ Secrets are `SecretStr` and only come from the environment or a git-ignored `.en
 | `GET /auth/callback` | Compares `state` with the login cookie, consumes it (single use), exchanges the code, validates the ID and access tokens, ends any previous session in this browser, creates the session, sets its cookie and clears the login cookie. Every refusal is the same 400 page; the reason is only logged. |
 | `POST /auth/logout` | CSRF-protected. Deletes the session, ends the Keycloak session, clears the cookie. Succeeds even if Keycloak is unavailable. |
 | `POST /auth/backchannel-logout` | Called by Keycloak. Validates the signed logout token and deletes the session it names, or every session of the subject if it names none. Not served by the edge. |
-| `GET /auth/verify` | Used by Traefik ForwardAuth to protect Flower and Grafana by role. |
+| `GET /auth/verify?capability=...` | Called by Traefik's ForwardAuth, inside Compose's network, before every request to a tool behind the edge (Flower; later Grafana). 204 if the signed-in user holds the capability; a redirect to sign in, and back to the page asked for if it stays on this site, if nobody is signed in; 403, logged and audited, otherwise. Only capabilities that guard such a tool may be asked about (today `admin.workers`); any other gives 404, so it is no way to find out what someone may do. Not routed by the edge. A refreshed session's cookie reaches the browser through `addAuthCookiesToResponse`. |
 | `GET /api/v1/me` | Current principal: subject, display name, roles, teams, capabilities, and the CSRF token. |
 
 ### 4.2 Redis keys (core instance)
@@ -153,7 +153,7 @@ roles:
   change_approver: { capabilities: [incident.read, runbook.read, chat.use, telemetry.read],
                      approve: { risks: [low, medium, high], scope: any_service } }
   auditor:         { capabilities: [incident.read, runbook.read, chat.use, telemetry.read, audit.read] }
-  admin:           { capabilities: [audit.read, admin.users, admin.policy] }
+  admin:           { capabilities: [audit.read, admin.users, admin.policy, admin.workers] }
 
 agents:                       # agent ceilings
   chat:     { capabilities: [incident.read, runbook.read, telemetry.read] }
@@ -540,7 +540,7 @@ The `bulk` queue also runs knowledge-graph extraction and the graph projector (a
 
 Beat schedules: a stale-run reaper (re-queues runs whose heartbeat stopped), approval expiry, scenario clock ticks for the simulator, and the nightly audit-chain verification.
 
-Flower runs behind Traefik ForwardAuth to `/auth/verify?role=admin`.
+Flower (observability overlay) is served at `https://remitops.localhost/ops/flower/`, on the app's host because the `__Host-` session cookie reaches no other host. Traefik asks `/auth/verify?capability=admin.workers` before every request; `admin.workers` is a managing capability, so only admin holds it. The Flower router matches only `GET` and `HEAD`, so Flower is read-only: its buttons that cancel tasks or stop workers reach the API, which has no such route. The router has an explicit priority, because Traefik otherwise prefers the longer app rule. Flower runs from the API's image with only the broker address, no published port, and no other secret.
 
 ## 11. API surface
 
