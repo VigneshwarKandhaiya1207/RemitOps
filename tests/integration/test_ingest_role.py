@@ -118,8 +118,8 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
         (INGEST_ROLE,),
     ).fetchall()
     columns = admin.execute(
-        "SELECT table_name, column_name FROM information_schema.column_privileges"
-        " WHERE grantee = %s AND table_name <> ALL (%s)",
+        "SELECT table_name, column_name, privilege_type FROM information_schema.column_privileges"
+        " WHERE grantee = %s AND table_name <> ALL (%s) ORDER BY 1, 2, 3",
         (INGEST_ROLE, [*TABLES, "source_readers"]),
     ).fetchall()
 
@@ -128,7 +128,12 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
         "source_readers": "SELECT",
         **{table: "DELETE,INSERT,SELECT,UPDATE" for table in WITH_CONTENT},
     }
-    assert columns == []
+    # Adding audit entries, and only the columns a writer may choose (migration 0008).
+    assert columns == [
+        ("audit_log", "details", "INSERT"),
+        ("audit_log", "event", "INSERT"),
+        ("audit_log", "subject", "INSERT"),
+    ]
 
 
 def test_ingestion_writes_a_runbook_and_sees_every_row(ingest: Conn) -> None:
@@ -215,7 +220,8 @@ def test_ingestion_cannot_change_the_registry(ingest: Conn, statement: str) -> N
     "statement",
     [
         "SELECT 1 FROM remitops.audit_log",
-        "INSERT INTO remitops.audit_log (event, subject, details) VALUES ('x', 'y', '{}')",
+        "INSERT INTO remitops.audit_log (event, subject, details)"
+        " VALUES ('auth.signed_in', 'someone', '{}')",
         "SELECT 1 FROM remitops.policy_versions",
         "SELECT 1 FROM remitops.alembic_version",
         "CREATE TABLE remitops.notes (id int)",
@@ -225,7 +231,7 @@ def test_ingestion_cannot_change_the_registry(ingest: Conn, statement: str) -> N
     ],
     ids=[
         "read-audit",
-        "write-audit",
+        "forge-a-sign-in",
         "read-policy-versions",
         "read-migrations",
         "create-table",
@@ -237,6 +243,18 @@ def test_ingestion_cannot_change_the_registry(ingest: Conn, statement: str) -> N
 def test_ingestion_is_refused_everything_else(ingest: Conn, statement: str) -> None:
     with pytest.raises(InsufficientPrivilege):
         ingest.execute(statement)
+
+
+def test_ingestion_records_its_runs_in_the_audit_log(admin: Conn, ingest: Conn) -> None:
+    # Only knowledge.* events: a trigger refuses any other from this role (migration 0008).
+    ingest.execute(
+        "INSERT INTO remitops.audit_log (event, subject, details)"
+        " VALUES ('knowledge.ingested', NULL, '{}')"
+    )
+
+    assert admin.execute("SELECT event, subject FROM remitops.audit_log").fetchall() == [
+        ("knowledge.ingested", None)
+    ]
 
 
 # --- Everyone else -----------------------------------------------------------------------------

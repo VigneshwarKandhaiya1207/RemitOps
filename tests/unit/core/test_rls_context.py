@@ -135,6 +135,9 @@ DIRECT = {
     # sources and source_readers, written at deployment as the migrator. A removed source takes
     # its documents with it through foreign keys, never through a statement here.
     "knowledge/registry.py": 1,
+    # As remitops_ingest, which reads every row through its own rules: a run's documents and its
+    # audit entry, and an audit entry alone when the fetcher refuses a source.
+    "knowledge/ingest.py": 2,
 }
 
 

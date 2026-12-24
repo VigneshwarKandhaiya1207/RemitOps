@@ -126,6 +126,13 @@ def test_the_application_cannot_choose_what_the_database_fills_in(
         app.execute(statement, (value,))
 
 
+def test_the_application_cannot_record_ingestion(migrated: BootstrapSettings) -> None:
+    # knowledge.* entries are the ingest role's alone (migration 0008), so the API cannot claim
+    # that a source was ingested, or refused.
+    with login(migrated) as app, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        add(app, event="knowledge.ingested")
+
+
 def test_the_application_cannot_change_or_remove_entries(migrated: BootstrapSettings) -> None:
     with login(migrated) as app:
         add(app)

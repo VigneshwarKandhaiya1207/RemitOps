@@ -1,0 +1,117 @@
+"""The ingestion task and the command that queues it, without a database or a network.
+
+The task carries only the source's name, on the bulk queue, where the only worker holding the
+ingest role's credentials listens. What a run does is tested against Postgres in
+tests/integration/test_ingest_write.py; here, that the task starts it and reports it.
+"""
+
+from typing import Any
+
+import pytest
+from celery import Celery
+from structlog.testing import capture_logs
+
+from remitops.core.settings import WorkerSettings
+from remitops.knowledge.ingest import Summary
+from remitops.workers import tasks
+from remitops.workers.app import RemitOpsTask, create_celery
+from remitops.workers.ingest import chosen, queue
+from remitops.workers.tasks import INGEST_SOURCE, register
+from tests.unit.workers.test_task_limits import BROKER, Counter
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+NAMES = ("prometheus-operator-runbooks", "kubernetes-debugging", "openshift-runbooks")
+
+
+@pytest.fixture
+def app() -> Celery:
+    app = create_celery(BROKER, WorkerSettings())
+    app.delivery_counter = Counter()
+    register(app)
+    return app
+
+
+# --- The task ----------------------------------------------------------------------------------
+
+
+def test_the_task_runs_on_the_bulk_queue_within_the_limits(app: Celery) -> None:
+    app.finalize()  # checks every task, as a worker does before its first task
+
+    task = app.tasks[INGEST_SOURCE]
+    assert INGEST_SOURCE == "knowledge.ingest_source"
+    assert isinstance(task, RemitOpsTask)
+    # Where Celery's own router sends it, as when the API or the command queues it.
+    assert app.amqp.router.route({}, INGEST_SOURCE)["queue"].name == "bulk"
+
+
+def test_the_task_ingests_the_source_it_names_and_logs_the_counts(
+    app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+
+    async def run(source_name: str) -> Summary:
+        started.append(source_name)
+        return Summary(source_name, COMMIT, added=2, changed=1, removed=0, unchanged=5)
+
+    monkeypatch.setattr(tasks, "run", run)
+
+    with capture_logs() as logs:
+        app.tasks[INGEST_SOURCE].apply(args=["openshift-runbooks"], throw=True)
+
+    assert started == ["openshift-runbooks"]
+    assert {
+        "event": "source_ingested",
+        "source": "openshift-runbooks",
+        "commit": COMMIT,
+        "added": 2,
+        "changed": 1,
+        "removed": 0,
+        "unchanged": 5,
+        "skipped": {},
+        "log_level": "info",
+    } in logs
+
+
+# --- The command that queues runs --------------------------------------------------------------
+
+
+def test_named_sources_are_queued_in_the_order_given() -> None:
+    assert chosen(["openshift-runbooks", "kubernetes-debugging"], NAMES) == (
+        "openshift-runbooks",
+        "kubernetes-debugging",
+    )
+
+
+def test_all_means_every_declared_source_in_name_order() -> None:
+    assert chosen(["--all"], NAMES) == tuple(sorted(NAMES))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["--all", "openshift-runbooks"], ["payments-runbooks"]],
+    ids=["nothing", "all-and-a-name", "an-undeclared-name"],
+)
+def test_anything_else_is_refused_before_a_task_is_queued(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as refused:
+        chosen(argv, NAMES)
+
+    assert refused.value.code == 2  # a usage error, as argparse reports it
+
+
+class Sender:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def send_task(self, name: str, *args: Any, **kwargs: Any) -> None:
+        self.sent.append((name, args, kwargs))
+
+
+def test_each_run_is_queued_on_bulk_with_the_name_only() -> None:
+    sender = Sender()
+
+    queue(sender, ("kubernetes-debugging", "openshift-runbooks"))
+
+    assert sender.sent == [
+        (INGEST_SOURCE, (), {"args": ["kubernetes-debugging"], "queue": "bulk"}),
+        (INGEST_SOURCE, (), {"args": ["openshift-runbooks"], "queue": "bulk"}),
+    ]

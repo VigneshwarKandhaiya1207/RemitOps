@@ -8,6 +8,10 @@ database fills in the number, the time and the hashes; this module never could.
 
 Where there is no other change to save with it, such as a sign-in, DatabaseAuditTrail writes the
 entry in a short transaction of its own.
+
+append() adds an entry without reading its number back, for a writer that may add entries but
+not read the log: ingestion, as remitops_ingest (migration 0008). Each role records only its own
+events; the database refuses the others.
 """
 
 import asyncio
@@ -26,15 +30,31 @@ type Event = Literal[
     "auth.signed_out_by_keycloak",
     "auth.refresh_failed",
     "authz.refused",
+    "knowledge.ingested",
+    "knowledge.refused",
 ]
 EVENTS: frozenset[str] = frozenset(get_args(Event.__value__))
 
 TIMEOUT_SECONDS = 5  # a sign-in waits at most this long for its entry
 
+_APPEND = text(
+    "INSERT INTO remitops.audit_log (event, subject, details) VALUES (:event, :subject, :details)"
+)
+# RETURNING reads the entry's number back, which needs the right to read the log.
 _ADD = text(
     "INSERT INTO remitops.audit_log (event, subject, details)"
     " VALUES (:event, :subject, :details) RETURNING id"
 )
+
+
+def _entry(event: Event, subject: str | None, details: dict[str, object]) -> dict[str, object]:
+    if event not in EVENTS:
+        raise ValueError(f"unknown audit event {event!r}")
+    # Sorted and compact: the same details always become the same text, and so the same hash.
+    content = json.dumps(
+        details, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return {"event": event, "subject": subject, "details": content}
 
 
 async def record(
@@ -45,15 +65,16 @@ async def record(
     The details must be JSON: text, numbers, true or false, null, lists and objects of them.
     Never a token, a password or a session ID.
     """
-    if event not in EVENTS:
-        raise ValueError(f"unknown audit event {event!r}")
-    # Sorted and compact: the same details always become the same text, and so the same hash.
-    content = json.dumps(
-        details, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    )
-    added = await connection.execute(_ADD, {"event": event, "subject": subject, "details": content})
+    added = await connection.execute(_ADD, _entry(event, subject, details))
     number: int = added.scalar_one()
     return number
+
+
+async def append(
+    connection: AsyncConnection, event: Event, subject: str | None, **details: object
+) -> None:
+    """Add an entry, as record() does, without reading its number back."""
+    await connection.execute(_APPEND, _entry(event, subject, details))
 
 
 class AuditUnavailableError(Exception):
