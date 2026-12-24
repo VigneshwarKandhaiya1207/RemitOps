@@ -79,8 +79,9 @@ async def engine(
     admin: psycopg.Connection[TupleRow], migrated: BootstrapSettings
 ) -> AsyncIterator[AsyncEngine]:
     source = admin.execute(
-        "INSERT INTO remitops.sources (name, kind, url)"
-        " VALUES ('demo', 'internal', 'https://git.example.com/runbooks') RETURNING id"
+        "INSERT INTO remitops.sources (name, kind, url, owner_team, classification)"
+        " VALUES ('demo', 'internal', 'https://git.example.com/runbooks', 'platform', 'internal')"
+        " RETURNING id"
     ).fetchone()
     assert source is not None
     for title, entries in CORPUS.items():

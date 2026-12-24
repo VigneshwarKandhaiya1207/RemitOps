@@ -74,7 +74,7 @@ def test_the_redirect_uri_is_the_one_keycloak_allows() -> None:
 # --- The policy ------------------------------------------------------------------------------
 
 
-def test_the_api_starts_only_after_the_policy_version_is_recorded() -> None:
+def test_the_api_starts_only_after_the_policy_and_the_sources_are_recorded() -> None:
     *_, script = services()["setup"]["command"]
 
     # Joined with &&: the first step that fails stops the rest, and with it the deployment.
@@ -82,6 +82,7 @@ def test_the_api_starts_only_after_the_policy_version_is_recorded() -> None:
         "python -m remitops.core.db_bootstrap",
         "alembic upgrade head",
         "python -m remitops.harness.policy_versions",
+        "python -m remitops.knowledge.registry",
     ]
     assert services()["api"]["depends_on"]["setup"] == {
         "condition": "service_completed_successfully"
@@ -162,3 +163,11 @@ def test_the_bulk_worker_connects_as_the_ingestion_role() -> None:
 
 def test_setup_creates_the_ingestion_role() -> None:
     assert "REMITOPS_BOOTSTRAP_INGEST_PASSWORD" in environment("setup")
+
+
+def test_setup_records_the_sources_file_inside_the_image() -> None:
+    # The registry is written from the reviewed copy in the image, as the policy is.
+    dockerfile = (INFRA_DIR.parent / "Dockerfile").read_text("utf-8")
+
+    assert "COPY sources ./sources" in dockerfile.splitlines()
+    assert "REMITOPS_SOURCES_PATH" not in environment("setup")

@@ -1,32 +1,114 @@
-"""The ingestion role against a real Postgres: it writes runbooks, and nothing else.
+"""The ingestion role against a real Postgres: it writes runbooks within the registry, and
+nothing else.
 
-remitops_ingest is the only role that may add, change or remove runbooks. Row-level security
-stays forced on the knowledge tables; the ingest role has rules of its own that let it see and
-write every row, while users still read only what document_acl grants them.
+remitops_ingest is the only role that may add, change or remove documents. It may not change
+the registry of sources and readers, which setup writes from sources/sources.yaml. Row-level
+security stays forced, and the database checks every row it writes: a document's owner team and
+classification must be its source's, and an access entry must name one of its source's readers.
+So even with these credentials, nobody can grant a runbook to an extra team.
 """
+
+from collections.abc import Iterator
 
 import psycopg
 import pytest
+import sqlalchemy
 from psycopg.errors import InsufficientPrivilege
 from psycopg.rows import TupleRow
 
-from remitops.core.db_bootstrap import INGEST_ROLE, BootstrapSettings
-from tests.integration.conftest import INGEST_PASSWORD
+from remitops.core.db_bootstrap import INGEST_ROLE, MIGRATOR_ROLE, BootstrapSettings
+from remitops.knowledge.registry import sync_registry
+from remitops.knowledge.sources import Source
+from tests.integration.conftest import INGEST_PASSWORD, MIGRATOR_PASSWORD, url_for
 from tests.integration.test_audit_log import login
-from tests.integration.test_knowledge_tables import TABLES, WITH_CONTENT, add_runbook, count
+from tests.integration.test_knowledge_tables import HASH, TABLES, WITH_CONTENT, count
 
 pytestmark = pytest.mark.integration
 
 type Conn = psycopg.Connection[TupleRow]
 
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+REGISTERED = Source.model_validate(
+    {
+        "name": "storefront-runbooks",
+        "kind": "internal",
+        "repository": "example-org/storefront-runbooks",
+        "commit": COMMIT,
+        "folder": "runbooks",
+        "owner_team": "storefront",
+        "classification": "internal",
+        "readers": {"teams": ["storefront"], "roles": ["auditor"]},
+    }
+)
 
-def as_ingest(settings: BootstrapSettings) -> Conn:
-    return psycopg.connect(
-        settings.conninfo(), user=INGEST_ROLE, password=INGEST_PASSWORD, autocommit=True
+
+def register(settings: BootstrapSettings, sources: list[Source]) -> None:
+    """Write the registry as setup does: as the migrator, in one transaction."""
+    url = url_for(settings, MIGRATOR_ROLE, MIGRATOR_PASSWORD)
+    engine = sqlalchemy.create_engine(url, poolclass=sqlalchemy.NullPool)
+    try:
+        with engine.begin() as connection:
+            sync_registry(connection, sources)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def registered(admin: Conn, migrated: BootstrapSettings) -> BootstrapSettings:
+    register(migrated, [REGISTERED])
+    return migrated
+
+
+@pytest.fixture
+def ingest(registered: BootstrapSettings) -> Iterator[Conn]:
+    with psycopg.connect(
+        registered.conninfo(), user=INGEST_ROLE, password=INGEST_PASSWORD, autocommit=True
+    ) as connection:
+        yield connection
+
+
+def add_document(
+    conn: Conn,
+    *,
+    owner_team: str = "storefront",
+    classification: str = "internal",
+    path: str = "runbooks/restart.md",
+) -> str:
+    row = conn.execute(
+        "INSERT INTO remitops.documents"
+        " (source_id, path, title, classification, owner_team, content_hash)"
+        " SELECT id, %s, 'Restart the checkout service', %s, %s, %s"
+        " FROM remitops.sources WHERE name = %s RETURNING id",
+        (path, classification, owner_team, HASH, REGISTERED.name),
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def grant(conn: Conn, document: str, grantee_type: str, grantee: str) -> None:
+    conn.execute(
+        "INSERT INTO remitops.document_acl (document_id, grantee_type, grantee)"
+        " VALUES (%s, %s, %s)",
+        (document, grantee_type, grantee),
     )
 
 
-def test_ingestion_may_read_and_write_the_four_knowledge_tables_and_nothing_else(
+def add_runbook(conn: Conn) -> str:
+    """A document of the registered source, readable by the storefront team, with one chunk."""
+    document = add_document(conn)
+    grant(conn, document, "team", "storefront")
+    conn.execute(
+        "INSERT INTO remitops.chunks (document_id, ordinal, heading_path, content)"
+        " VALUES (%s, 0, ARRAY['Checkout', 'Restart'], 'Restart the pods one at a time.')",
+        (document,),
+    )
+    return document
+
+
+# --- What the role may reach -------------------------------------------------------------------
+
+
+def test_ingestion_may_write_documents_and_only_read_the_registry(
     admin: Conn, migrated: BootstrapSettings
 ) -> None:
     # Read from the catalogue, so a grant added later on any table shows up here.
@@ -38,33 +120,95 @@ def test_ingestion_may_read_and_write_the_four_knowledge_tables_and_nothing_else
     columns = admin.execute(
         "SELECT table_name, column_name FROM information_schema.column_privileges"
         " WHERE grantee = %s AND table_name <> ALL (%s)",
-        (INGEST_ROLE, list(TABLES)),
+        (INGEST_ROLE, [*TABLES, "source_readers"]),
     ).fetchall()
 
-    assert dict(tables) == {table: "DELETE,INSERT,SELECT,UPDATE" for table in TABLES}
+    assert dict(tables) == {
+        "sources": "SELECT",
+        "source_readers": "SELECT",
+        **{table: "DELETE,INSERT,SELECT,UPDATE" for table in WITH_CONTENT},
+    }
     assert columns == []
 
 
-def test_ingestion_writes_a_runbook_and_sees_every_row(
-    admin: Conn, migrated: BootstrapSettings
-) -> None:
+def test_ingestion_writes_a_runbook_and_sees_every_row(ingest: Conn) -> None:
     # The runbook is for the storefront team, and the ingest role says nobody is asking: it sees
     # the rows anyway, because it writes for every team.
-    with as_ingest(migrated) as ingest:
-        document = add_runbook(ingest)
-        assert {table: count(ingest, table) for table in WITH_CONTENT} == dict.fromkeys(
-            WITH_CONTENT, 1
-        )
+    document = add_runbook(ingest)
+    assert {table: count(ingest, table) for table in WITH_CONTENT} == dict.fromkeys(WITH_CONTENT, 1)
 
+    ingest.execute(
+        "UPDATE remitops.documents SET title = 'Restart checkout', version = 2 WHERE id = %s",
+        (document,),
+    )
+    ingest.execute("DELETE FROM remitops.documents WHERE id = %s", (document,))
+
+    assert {table: count(ingest, table) for table in WITH_CONTENT} == dict.fromkeys(WITH_CONTENT, 0)
+
+
+# --- The database checks what it writes --------------------------------------------------------
+
+
+def test_every_reader_the_registry_lists_may_be_granted(ingest: Conn) -> None:
+    document = add_document(ingest)
+
+    grant(ingest, document, "team", "storefront")
+    grant(ingest, document, "role", "auditor")
+
+    assert count(ingest, "document_acl") == 2
+
+
+@pytest.mark.parametrize(
+    ("grantee_type", "grantee"),
+    [("team", "payments"), ("role", "responder"), ("principal", "someone"), ("role", "storefront")],
+    ids=["another-team", "another-role", "a-person", "a-team-name-as-a-role"],
+)
+def test_granting_a_runbook_to_anyone_else_is_refused(
+    ingest: Conn, grantee_type: str, grantee: str
+) -> None:
+    document = add_document(ingest)
+
+    with pytest.raises(InsufficientPrivilege):
+        grant(ingest, document, grantee_type, grantee)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"owner_team": "payments"}, {"classification": "public"}, {"classification": "confidential"}],
+    ids=["another-owner", "less-protected", "more-protected"],
+)
+def test_a_document_must_carry_its_sources_owner_and_classification(
+    ingest: Conn, changes: dict[str, str]
+) -> None:
+    with pytest.raises(InsufficientPrivilege):
+        add_document(ingest, **changes)
+
+
+def test_a_written_document_cannot_be_moved_to_another_owner(ingest: Conn) -> None:
+    document = add_document(ingest)
+
+    with pytest.raises(InsufficientPrivilege):
         ingest.execute(
-            "UPDATE remitops.documents SET title = 'Restart checkout', version = 2 WHERE id = %s",
-            (document,),
+            "UPDATE remitops.documents SET owner_team = 'payments' WHERE id = %s", (document,)
         )
-        ingest.execute("DELETE FROM remitops.documents WHERE id = %s", (document,))
 
-        assert {table: count(ingest, table) for table in WITH_CONTENT} == dict.fromkeys(
-            WITH_CONTENT, 0
-        )
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO remitops.sources (name, kind, url, owner_team, classification)"
+        " VALUES ('mine', 'internal', 'https://example.com', 'payments', 'public')",
+        "UPDATE remitops.sources SET owner_team = 'payments'",
+        "DELETE FROM remitops.sources",
+        "INSERT INTO remitops.source_readers (source_id, grantee_type, grantee)"
+        " SELECT id, 'team', 'payments' FROM remitops.sources",
+        "DELETE FROM remitops.source_readers",
+    ],
+    ids=["add-source", "change-source", "remove-source", "add-reader", "remove-reader"],
+)
+def test_ingestion_cannot_change_the_registry(ingest: Conn, statement: str) -> None:
+    with pytest.raises(InsufficientPrivilege):
+        ingest.execute(statement)
 
 
 @pytest.mark.parametrize(
@@ -90,19 +234,21 @@ def test_ingestion_writes_a_runbook_and_sees_every_row(
         "truncate",
     ],
 )
-def test_ingestion_is_refused_everything_else(migrated: BootstrapSettings, statement: str) -> None:
-    with as_ingest(migrated) as ingest, pytest.raises(InsufficientPrivilege):
+def test_ingestion_is_refused_everything_else(ingest: Conn, statement: str) -> None:
+    with pytest.raises(InsufficientPrivilege):
         ingest.execute(statement)
 
 
+# --- Everyone else -----------------------------------------------------------------------------
+
+
 def test_users_still_read_only_their_runbooks_after_ingestion(
-    admin: Conn, migrated: BootstrapSettings
+    ingest: Conn, registered: BootstrapSettings
 ) -> None:
-    with as_ingest(migrated) as ingest:
-        add_runbook(ingest)  # readable by the storefront team only
+    add_runbook(ingest)  # readable by the storefront team only
 
     def documents(team: str | None) -> int:
-        with login(migrated) as app, app.transaction():
+        with login(registered) as app, app.transaction():
             if team is not None:
                 app.execute(
                     "SELECT set_config('remitops.subject', 'someone', true),"
@@ -118,8 +264,21 @@ def test_users_still_read_only_their_runbooks_after_ingestion(
     assert documents(None) == 0  # the ingest role's rules are not the application's
 
 
-def test_the_application_still_cannot_write_runbooks(
-    admin: Conn, migrated: BootstrapSettings
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO remitops.sources (name, kind, url, owner_team, classification)"
+        " VALUES ('mine', 'internal', 'https://example.com', 'payments', 'public')",
+        "UPDATE remitops.sources SET owner_team = 'payments'",
+        "SELECT 1 FROM remitops.source_readers",
+        "INSERT INTO remitops.documents (source_id, path, title, classification, owner_team,"
+        " content_hash) SELECT id, 'x.md', 'x', 'internal', 'storefront', repeat('a', 64)"
+        " FROM remitops.sources",
+    ],
+    ids=["add-source", "change-source", "read-readers", "add-document"],
+)
+def test_the_application_can_change_neither_the_registry_nor_runbooks(
+    registered: BootstrapSettings, statement: str
 ) -> None:
-    with login(migrated) as app, pytest.raises(InsufficientPrivilege):
-        add_runbook(app)
+    with login(registered) as app, pytest.raises(InsufficientPrivilege):
+        app.execute(statement)

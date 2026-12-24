@@ -160,7 +160,8 @@ services:
       - >-
         python -m remitops.core.db_bootstrap &&
         alembic upgrade head &&
-        python -m remitops.harness.policy_versions
+        python -m remitops.harness.policy_versions &&
+        python -m remitops.knowledge.registry
     environment:
       <<: *remitops-env
       # Only this one-shot service holds the schema owner's and the administrator's credentials.
