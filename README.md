@@ -221,6 +221,9 @@ Architecture decisions are recorded as ADRs in [`docs/adr`](docs/adr):
 - [ADR-0001](docs/adr/0001-deterministic-enforcement.md): the model proposes, code decides
 - [ADR-0002](docs/adr/0002-ontology-guided-graphrag.md): ontology-guided GraphRAG
 - [ADR-0003](docs/adr/0003-supabase-postgres-dedicated-schema.md): Supabase Postgres, in a dedicated schema
+- [ADR-0004](docs/adr/0004-heading-aware-chunking.md): runbooks chunked at their headings, each chunk carrying its heading path
+- [ADR-0005](docs/adr/0005-incremental-ingestion.md): incremental ingestion, redoing only what changed
+- [ADR-0006](docs/adr/0006-retrieval-cache-ids-only.md): a retrieval cache of chunk IDs only, read again under row-level security
 
 New ones start from the [template](docs/adr/0000-template.md).
 
