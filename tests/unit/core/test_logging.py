@@ -168,3 +168,48 @@ def test_a_line_without_a_user_gets_no_hash(capsys: pytest.CaptureFixture[str]) 
     line = last_line(capsys)
     assert line.get("subject") is None
     assert "subject_hash" not in line
+
+
+# --- Libraries that log every request ----------------------------------------------------------
+
+REQUEST_LINE = 'HTTP Request: GET https://raw.githubusercontent.com/o/r/c/a.md "HTTP/1.1 200 OK"'
+
+
+def test_each_outgoing_request_is_not_logged(capsys: pytest.CaptureFixture[str]) -> None:
+    # httpx2 writes one line per request: 457 for one ingestion of the three sources.
+    configure_logging("INFO")
+    logging.getLogger("httpx2").info(REQUEST_LINE)
+
+    assert capsys.readouterr().out == ""
+
+
+def test_a_warning_from_the_http_client_is_still_logged(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging("INFO")
+    logging.getLogger("httpx2").warning("connection pool is full")
+
+    line = last_line(capsys)
+    assert (line["event"], line["level"], line["logger"]) == (
+        "connection pool is full",
+        "warning",
+        "httpx2",
+    )
+
+
+def test_every_request_is_logged_when_debugging(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("DEBUG")
+    logging.getLogger("httpx2").info(REQUEST_LINE)
+
+    assert last_line(capsys)["event"] == REQUEST_LINE
+
+
+def test_configuring_again_quietens_the_requests_again(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A worker or a test may configure logging more than once; the last call decides.
+    configure_logging("DEBUG")
+    configure_logging("INFO")
+    logging.getLogger("httpx2").info(REQUEST_LINE)
+
+    assert capsys.readouterr().out == ""

@@ -34,6 +34,11 @@ _URL_CREDENTIALS = re.compile(r"(?P<head>\b[a-z][a-z0-9+.-]*://[^:/@\s]*:)[^@\s/
 # the root handler, or they bypass JSON formatting, redaction and trace IDs.
 _SELF_CONFIGURED_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
+# Libraries that log every call they make, and the least a line needs to be written. httpx2 logs
+# one INFO line per request: 457 for one ingestion of the three sources, burying the lines that
+# matter. Under DEBUG they are written all the same.
+_NOISY_LOGGERS = {"httpx2": logging.WARNING}
+
 
 def _drop_query_string(record: logging.LogRecord) -> bool:
     """Filter for uvicorn's access log: log the path only. Never rejects a line.
@@ -140,3 +145,7 @@ def configure_logging(level: str = "INFO") -> None:
         library_logger.propagate = True
     # Adding the same filter again does nothing, so this function can be called repeatedly.
     logging.getLogger("uvicorn.access").addFilter(_drop_query_string)
+
+    # Set on every call, so the last configuration decides; NOTSET follows the root's level.
+    for name, least in _NOISY_LOGGERS.items():
+        logging.getLogger(name).setLevel(least if numeric_level > logging.DEBUG else logging.NOTSET)
