@@ -26,8 +26,9 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"  # a Git commit ID: 40 hexad
 def add_runbook(admin: Conn, path: str = "runbooks/restart.md") -> str:
     """One source, one document readable by the storefront team, one chunk. Returns its ID."""
     source = admin.execute(
-        "INSERT INTO remitops.sources (name, kind, url, licence, revision)"
-        " VALUES (%s, 'open_source', %s, 'Apache-2.0', %s)"
+        "INSERT INTO remitops.sources"
+        " (name, kind, url, licence, revision, owner_team, classification)"
+        " VALUES (%s, 'open_source', %s, 'Apache-2.0', %s, 'storefront', 'internal')"
         " ON CONFLICT (name) DO UPDATE SET name = excluded.name RETURNING id",
         ("openshift-runbooks", "https://github.com/openshift/runbooks", COMMIT),
     ).fetchone()
@@ -123,8 +124,9 @@ def test_the_application_cannot_add_a_document(admin: Conn, migrated: BootstrapS
 def test_a_companys_own_runbooks_need_no_licence(admin: Conn, migrated: BootstrapSettings) -> None:
     # The company owns them. Requiring a licence would only make someone invent one.
     admin.execute(
-        "INSERT INTO remitops.sources (name, kind, url)"
-        " VALUES ('platform-runbooks', 'internal', 'https://git.example.com/platform/runbooks')"
+        "INSERT INTO remitops.sources (name, kind, url, owner_team, classification)"
+        " VALUES ('platform-runbooks', 'internal', 'https://git.example.com/platform/runbooks',"
+        " 'platform', 'internal')"
     )
 
     row = admin.execute(

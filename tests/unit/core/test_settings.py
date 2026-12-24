@@ -1,6 +1,7 @@
 """Typed settings: load from the environment, fail fast on bad values, never render secrets."""
 
 import os
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -113,6 +114,11 @@ def test_migrator_url_is_still_validated_when_set(env: pytest.MonkeyPatch) -> No
     env.setenv("REMITOPS_DB__MIGRATOR_URL", "postgresql://mig:pw@localhost/remitops")
     with pytest.raises(ValidationError, match=r"postgresql\+psycopg://"):
         load()
+
+
+def test_the_sources_file_is_found_like_the_policy_file(env: pytest.MonkeyPatch) -> None:
+    # Relative to the working directory: /app in the image, the repository locally.
+    assert load().sources_path == Path("sources/sources.yaml")
 
 
 def test_ingest_url_is_optional_for_processes_that_do_not_ingest(env: pytest.MonkeyPatch) -> None:
