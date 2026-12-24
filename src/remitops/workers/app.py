@@ -9,6 +9,15 @@
 - A task may receive identifiers only. Its arguments are visible to anyone who can read the broker
   or Flower, so text, tokens and settings never travel there. The check runs when the application
   is finalised, before the worker takes its first task: a task that breaks it stops the worker.
+- Work is bounded. Every task is a RemitOpsTask, which the same check enforces:
+  - a task is delivered at most MAX_DELIVERIES times per attempt. A task that kills its worker
+    (out of memory, a crash) would otherwise be handed on forever; past the limit it is
+    acknowledged without running, and logged as task_abandoned. Deliveries are counted in Redis
+    core, which Celery's Redis transport does not do. Without a count, the task does not run.
+  - an error whose `temporary` attribute is True is retried, at most MAX_RETRIES times, after
+    30 s, then twice as long each time. Any other error fails the task at once. A failure is
+    logged as task_failed with the error's type, never its message, which may carry data.
+  This cannot be done with Celery's signals: Celery swallows exceptions raised in their handlers.
 
 Creating the application opens no connection.
 """
@@ -16,10 +25,12 @@ Creating the application opens no connection.
 import inspect
 import typing
 import uuid
-from typing import Any
+from typing import Any, Protocol
 
-from celery import Celery
+import structlog
+from celery import Celery, Task
 from kombu.entity import Exchange, Queue
+from redis import Redis
 
 from remitops.core.settings import WorkerSettings
 
@@ -29,22 +40,104 @@ RESTORE_INTERVAL_SECONDS = 10
 # Besides these types, a str is allowed when its name says it is an identifier.
 IDENTIFIER_TYPES: frozenset[type] = frozenset({uuid.UUID, int, bool})
 IDENTIFIER_SUFFIXES = ("_id", "_name")
+MAX_DELIVERIES = 3
+MAX_RETRIES = 5
+FIRST_RETRY_SECONDS = 30
+COUNT_KEY = "remitops:deliveries:{task_id}:{attempt}"
+
+log = structlog.get_logger(__name__)
 
 
 class TaskArgumentError(RuntimeError):
-    """A task could receive something other than identifiers, or outlive the visibility timeout."""
+    """A task breaks the rules: it could receive something other than identifiers, outlive the
+    visibility timeout, or run without the limits of RemitOpsTask."""
+
+
+class DeliveryCountError(RuntimeError):
+    """A delivery could not be counted, so the task was not run."""
+
+
+class DeliveryCounter(Protocol):
+    def count(self, key: str, expire_seconds: int) -> int:
+        """Add one to the count under this key and return it; the key expires on its own."""
+        ...
+
+
+class RedisDeliveryCounter:
+    def __init__(self, redis: Redis) -> None:
+        self._redis = redis
+
+    def count(self, key: str, expire_seconds: int) -> int:
+        pipeline = self._redis.pipeline()
+        pipeline.incr(key)
+        pipeline.expire(key, expire_seconds)
+        counted, _ = pipeline.execute()
+        return int(counted)
+
+
+def retry_delay(retries: int) -> int:
+    """Seconds to wait before retry number retries + 1: 30, 60, 120, 240, 480."""
+    return int(FIRST_RETRY_SECONDS * 2**retries)
+
+
+class RemitOpsTask(Task):  # type: ignore[misc]  # Celery ships no type information
+    """Every RemitOps task: a bounded number of deliveries, and retries only when they may help."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Read before running: Task.__call__ replaces the request while the task body runs.
+        task_id, attempt = self.request.id, int(self.request.retries or 0)
+        context = {"task": self.name, "task_id": task_id, "attempt": attempt}
+        deliveries = self._count(task_id, attempt, context)
+        if deliveries > MAX_DELIVERIES:
+            log.error("task_abandoned", deliveries=deliveries, **context)
+            return None
+        try:
+            return super().__call__(*args, **kwargs)
+        except Exception as error:
+            if getattr(error, "temporary", False) is True and attempt < MAX_RETRIES:
+                countdown = retry_delay(attempt)
+                log.warning(
+                    "task_retrying", error=type(error).__name__, countdown=countdown, **context
+                )
+                raise self.retry(exc=error, countdown=countdown, max_retries=MAX_RETRIES) from error
+            log.error("task_failed", error=type(error).__name__, **context)
+            raise
+
+    def _count(self, task_id: str, attempt: int, context: dict[str, Any]) -> int:
+        # self.app is untyped (Celery ships no types), so name what it holds.
+        settings: WorkerSettings = self.app.worker_settings
+        counter: DeliveryCounter = self.app.delivery_counter
+        key = COUNT_KEY.format(task_id=task_id, attempt=attempt)
+        try:
+            return counter.count(key, settings.visibility_timeout_seconds * (MAX_DELIVERIES + 1))
+        except Exception as error:
+            log.error("task_not_counted", error=type(error).__name__, **context)
+            raise DeliveryCountError(f"could not count deliveries of {self.name}") from error
 
 
 class _RemitOpsCelery(Celery):  # type: ignore[misc]  # Celery ships no type information
     def __init__(self, settings: WorkerSettings, **options: Any) -> None:
-        super().__init__(**options)
-        self._worker_settings = settings
+        super().__init__(task_cls=RemitOpsTask, **options)
+        self.worker_settings = settings
+        self._delivery_counter: DeliveryCounter | None = None
+
+    @property
+    def delivery_counter(self) -> DeliveryCounter:
+        """Counts in the broker's Redis. Connects on first use, not when the app is created."""
+        if self._delivery_counter is None:
+            redis = Redis.from_url(self.conf.broker_url, socket_timeout=5)
+            self._delivery_counter = RedisDeliveryCounter(redis)
+        return self._delivery_counter
+
+    @delivery_counter.setter
+    def delivery_counter(self, counter: DeliveryCounter) -> None:
+        self._delivery_counter = counter
 
     def finalize(self, auto: bool = False) -> None:
         first = not self.finalized
         super().finalize(auto)
         if first:
-            check_tasks(self.tasks, self._worker_settings)
+            check_tasks(self.tasks, self.worker_settings)
 
 
 def create_celery(broker_url: str, settings: WorkerSettings) -> Celery:
@@ -89,6 +182,8 @@ def check_tasks(tasks: typing.Mapping[str, Any], settings: WorkerSettings) -> No
     for name, task in sorted(tasks.items()):
         if name.startswith("celery."):  # Celery's own, for groups and chords: not ours to check
             continue
+        if not isinstance(task, RemitOpsTask):
+            raise TaskArgumentError(f"task {name} is not a RemitOpsTask: it would run unbounded")
         if task.time_limit is not None and task.time_limit >= settings.visibility_timeout_seconds:
             raise TaskArgumentError(
                 f"task {name} may run longer than the visibility timeout: it could run twice"

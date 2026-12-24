@@ -1,7 +1,10 @@
 """A worker application for test_worker_redelivery.py, started as a real worker process.
 
-Its one task counts its attempts in Redis. The first attempt sleeps, so the test can kill the
-worker while it runs; any later attempt records that it finished.
+test.redelivered counts its attempts in Redis. The first attempt sleeps, so the test can kill
+the worker while it runs; any later attempt records that it finished.
+
+test.crashes counts its runs, then kills its own worker every time, as a task that runs out of
+memory would. Only the delivery limit stops it.
 """
 
 import os
@@ -27,3 +30,9 @@ def redelivered(job_id: str) -> None:
     if attempts == 1:
         time.sleep(FIRST_ATTEMPT_SECONDS)
     redis.set(f"test:{job_id}:finished", attempts)
+
+
+@app.task(name="test.crashes", shared=False)
+def crashes(job_id: str) -> None:
+    redis.incr(f"test:{job_id}:runs")
+    os._exit(1)  # the whole worker process, at once: no chance to tell Redis anything
