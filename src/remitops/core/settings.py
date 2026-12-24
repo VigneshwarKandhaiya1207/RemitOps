@@ -87,6 +87,26 @@ class WorkerSettings(_Group):
         return self
 
 
+class KnowledgeSettings(_Group):
+    """How runbooks are cut into chunks (ADR-0004). Sizes are in tokens.
+
+    Every chunk records these values (with the chunker's version) as its document's chunking
+    key, so changing one chunks every document again on the next run.
+    """
+
+    chunk_target_tokens: int = Field(default=500, ge=1)
+    chunk_overlap: float = Field(default=0.15, ge=0, lt=0.5)  # a share of the target
+    chunk_merge_below_tokens: int = Field(default=100, ge=0)
+
+    @model_validator(mode="after")
+    def _merge_below_target(self) -> Self:
+        if self.chunk_merge_below_tokens >= self.chunk_target_tokens:
+            raise ValueError(
+                "knowledge.chunk_merge_below_tokens must be below knowledge.chunk_target_tokens"
+            )
+        return self
+
+
 class GraphSettings(_Group):
     uri: str
     user: str = "neo4j"
@@ -204,11 +224,13 @@ class Settings(BaseSettings):
     # Relative to the working directory. The image has its own copy; no deployment overrides it.
     policy_path: Path = Path("policy/policy.yaml")
     sources_path: Path = Path("sources/sources.yaml")
+    redaction_path: Path = Path("guardrails/redaction.yaml")
     db: DatabaseSettings
     redis: RedisSettings
     graph: GraphSettings
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
     workers: WorkerSettings = Field(default_factory=WorkerSettings)
+    knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     # Only processes that sign users in (the API) are given the session key and the client secret.
     session: SessionSettings | None = None
     oidc: OidcSettings | None = None

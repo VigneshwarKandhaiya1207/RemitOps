@@ -99,7 +99,9 @@ async def engine(
                 (document[0], grantee_type, grantee),
             )
         admin.execute(
-            "INSERT INTO remitops.chunks (document_id, ordinal, content) VALUES (%s, 0, %s)",
+            "INSERT INTO remitops.chunks"
+            " (document_id, ordinal, heading_text, content, content_hash)"
+            " VALUES (%s, 0, '', %s, repeat('0', 64))",
             (document[0], f"The text of {title}."),
         )
     engine = create_async_engine(url_for(migrated, APP_ROLE, APP_PASSWORD))

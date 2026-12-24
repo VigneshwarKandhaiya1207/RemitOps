@@ -98,9 +98,11 @@ def add_runbook(conn: Conn) -> str:
     document = add_document(conn)
     grant(conn, document, "team", "storefront")
     conn.execute(
-        "INSERT INTO remitops.chunks (document_id, ordinal, heading_path, content)"
-        " VALUES (%s, 0, ARRAY['Checkout', 'Restart'], 'Restart the pods one at a time.')",
-        (document,),
+        "INSERT INTO remitops.chunks"
+        " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
+        " VALUES (%s, 0, ARRAY['Checkout', 'Restart'], %s, 'Restart the pods one at a time.',"
+        " repeat('0', 64))",
+        (document, "Checkout \u203a Restart"),
     )
     return document
 

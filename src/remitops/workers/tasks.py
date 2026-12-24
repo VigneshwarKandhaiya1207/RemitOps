@@ -4,7 +4,8 @@ knowledge.ingest_source ingests one declared source. It runs on the bulk queue, 
 alone holds the ingest role's credentials, and carries only the source's name: the source itself
 is read from the sources file in the image. Being a RemitOpsTask, it is delivered at most
 MAX_DELIVERIES times, and a temporary error (a timeout, a rate limit, a busy source) is retried
-later with backoff; any other error fails it at once.
+later with backoff; any other error fails it at once. A detectors file that cannot be trusted
+(guardrails/redaction.yaml) is such an error: nothing is ingested unredacted.
 """
 
 import asyncio
@@ -17,6 +18,7 @@ from sqlalchemy.pool import NullPool
 
 from remitops.core.settings import get_settings
 from remitops.knowledge.ingest import Summary, ingest, load_source
+from remitops.knowledge.preparation import preparer
 
 INGEST_SOURCE = "knowledge.ingest_source"
 BULK = "bulk"
@@ -33,6 +35,8 @@ async def run(source_name: str) -> Summary:
     """
     settings = get_settings()
     source = load_source(settings.sources_path, source_name)
+    # Before any connection: a detectors file that fails its own examples stops the run here.
+    prepare = preparer(settings.knowledge, settings.redaction_path)
     engine = create_async_engine(
         settings.db.require_ingest_url().get_secret_value(),
         poolclass=NullPool,
@@ -41,7 +45,7 @@ async def run(source_name: str) -> Summary:
     try:
         # The fetcher sets the headers, the timeout and "no redirects" on every request.
         async with httpx2.AsyncClient() as http:
-            return await ingest(source, engine, http)
+            return await ingest(source, engine, http, prepare)
     finally:
         await engine.dispose()
 
@@ -57,6 +61,9 @@ def ingest_source(source_name: str) -> None:
         removed=summary.removed,
         unchanged=summary.unchanged,
         skipped=summary.skipped,
+        rechunked=summary.rechunked,
+        chunks=summary.chunks,
+        redacted=summary.redacted,
     )
 
 
