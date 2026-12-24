@@ -1,0 +1,104 @@
+{
+  "version": "1",
+  "documents": {
+    "alert-runbook.md": [
+      {
+        "ordinal": 0,
+        "heading_path": [
+          "KubeNodeUnreachable"
+        ],
+        "content": "## Meaning\n\nA node has not reported its status to the control plane for more than five minutes. The node\ncontroller marks it unreachable and, after the eviction timeout, starts moving its workloads.\n\n## Impact\n\nWorkloads on the node may be unavailable."
+      },
+      {
+        "ordinal": 1,
+        "heading_path": [
+          "KubeNodeUnreachable",
+          "Diagnosis"
+        ],
+        "content": "Check the node's conditions and the last time it reported:\n\n```shell\n# the Ready condition and its last heartbeat\noc get node \"$NODE\" -o jsonpath='{.status.conditions[?(@.type==\"Ready\")]}'\n```\n\nIf the node is a virtual machine, check it in the provider's console before touching the\ncluster. A node that is powered off cannot be fixed from the cluster side.\n\n1. Confirm the node is unreachable and not just slow: run `oc get nodes` twice, a minute apart.\n2. Check whether other nodes in the same zone are affected. A whole zone going unreachable points\n   to the network or the provider, not the node.\n3. Look for a recent change: a machine config rollout, a kernel update, or a certificate\n   rotation. Each of these restarts the kubelet, and a kubelet that fails to come back leaves the\n   node unreachable. Compare the time the node stopped reporting with the time of the last\n   rollout, and read the kubelet journal on the node if you can still reach it through the\n   provider's serial console, because the journal records why the kubelet failed to start, which\n   is usually a certificate that has not been approved yet or a configuration file that the\n   rollout left half written. If the certificate is pending, approve it and wait two minutes for\n   the kubelet to report again."
+      },
+      {
+        "ordinal": 2,
+        "heading_path": [
+          "KubeNodeUnreachable",
+          "Diagnosis",
+          "Kubelet logs"
+        ],
+        "content": "```shell\noc adm node-logs \"$NODE\" -u kubelet --tail=200\n```\n\n#### Older clusters\n\nOn clusters older than 4.10, read the journal through a debug pod instead."
+      },
+      {
+        "ordinal": 3,
+        "heading_path": [
+          "KubeNodeUnreachable",
+          "Mitigation"
+        ],
+        "content": "| Cause | Action |\n| --- | --- |\n| Pending kubelet certificate | Approve it with `oc adm certificate approve` |\n| Powered-off machine | Start it from the provider's console |\n| Failed rollout | Pause the machine config pool and roll back |\n| Zone outage | Wait for the provider; do not drain the zone |"
+      }
+    ],
+    "no-headings.md": [
+      {
+        "ordinal": 0,
+        "heading_path": [
+          "no-headings"
+        ],
+        "content": "Escalation notes for the on-call engineer. These notes have no headings, so the whole file is one\nsection named after the file."
+      },
+      {
+        "ordinal": 1,
+        "heading_path": [
+          "no-headings"
+        ],
+        "content": "Page the owning team first. If they do not acknowledge within fifteen minutes, page their manager.\nIf the incident affects payments, open a bridge call at once. Keep a written timeline in the\nincident channel from the first page onwards: who was paged, when they answered, what was tried,\nand what changed. Every action that touches production is written down before it is taken, with\nthe command and the expected result, so that anyone joining the call can follow what happened\nwithout asking. When an action fails, write the error as it appeared, not a summary of it. When\nthe incident is resolved, the timeline becomes the first draft of the review, and the review is\ndue within five working days. The review names no one: it describes what the system allowed, not\nwho made a mistake. Actions from the review are tracked as tickets with an owner and a date, and\nthe review is closed only when every action is done or deliberately dropped with a reason. A\nreview that ends with \"be more careful\" has not found the cause. The cause is the condition that\nlet a reasonable person take an action that turned out to be harmful, and the fix changes that\ncondition. Examples are a missing confirmation, a dashboard that hid the error, or a runbook step\nthat was out of date. Each of these can be fixed, and each fix is checked at the next game day."
+      },
+      {
+        "ordinal": 2,
+        "heading_path": [
+          "no-headings"
+        ],
+        "content": "Examples are a missing confirmation, a dashboard that hid the error, or a runbook step\nthat was out of date. Each of these can be fixed, and each fix is checked at the next game day.\nA game day replays a past incident against a staging copy of the system, with the fix in place,\nand passes only when the same steps no longer cause the same harm. Game days are scheduled by\nthe team that owns the fix, announced a week ahead, and run by someone who was not on the\noriginal call, so that the runbook is tested by a reader who does not already know the answer.\nWhatever that reader had to ask is a gap in the runbook, and the gap is fixed before the game day\nis marked as passed."
+      }
+    ],
+    "operator-runbook.md": [
+      {
+        "ordinal": 0,
+        "heading_path": [
+          "Target Down"
+        ],
+        "content": "## Meaning\n\nOne or more scrape targets have been unreachable for longer than the alert's `for` duration.\n\n## Impact\n\nMetrics from the target are missing, so alerts based on them cannot fire. This is a blind spot,\nnot an outage in itself.\n\n## Diagnosis\n\nOpen the Targets page in the Prometheus UI and find the target's last error.\n\n> A target that is down because its pod was deliberately scaled to zero is not a problem. Silence\n> the alert for that job instead of fixing the target.\n\nCommon errors and what they mean:\n\n- `connection refused`: the process is not listening on the scraped port.\n- `context deadline exceeded`: the target answered too slowly; check its load.\n- `server returned HTTP status 403 Forbidden`: the scrape lacks the token or the role it needs."
+      },
+      {
+        "ordinal": 1,
+        "heading_path": [
+          "Target Down",
+          "Mitigation"
+        ],
+        "content": "Fix the target, then confirm the alert resolves on the next evaluation."
+      }
+    ],
+    "task-page.md": [
+      {
+        "ordinal": 0,
+        "heading_path": [
+          "Debug Running Pods"
+        ],
+        "content": "<!-- overview -->\n\nThis page explains how to debug Pods that are running, or crashing, on a node.\n\n{{< note >}}\nSome of these steps need a recent version of the command-line tool.\n{{< /note >}}"
+      },
+      {
+        "ordinal": 1,
+        "heading_path": [
+          "Debug Running Pods"
+        ],
+        "content": "## Examining pod logs\n\nFirst, look at the logs of the affected container:\n\n```shell\nkubectl logs ${POD_NAME} ${CONTAINER_NAME}\n```\n\nIf the container has crashed before, read the previous container's logs:\n\n```shell\nkubectl logs --previous ${POD_NAME} ${CONTAINER_NAME}\n```\n\n## Debugging with an ephemeral container\n\nEphemeral containers are useful when the container has crashed or its image has no debugging\ntools."
+      },
+      {
+        "ordinal": 2,
+        "heading_path": [
+          "Debug Running Pods",
+          "Debugging with an ephemeral container",
+          "Example"
+        ],
+        "content": "1. Create a pod for the example:\n\n   ```shell\n   kubectl run ephemeral-demo --image=registry.k8s.io/pause:3.1 --restart=Never\n   ```\n2. Add a debugging container and attach to it:\n\n   ```shell\n   kubectl debug -it ephemeral-demo --image=busybox:1.28 --target=ephemeral-demo\n   ```\n3. Delete the pod when you are done."
+      }
+    ]
+  }
+}
