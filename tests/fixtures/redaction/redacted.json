@@ -1,0 +1,21 @@
+{
+  "version": "1",
+  "documents": {
+    "planted-runbook.md": {
+      "text": "# PaymentsGatewayErrors\n\n## Meaning\n\nThe payments gateway at [REDACTED:ip] is returning errors. Its pods run on 10.128.4.17 and\n10.128.4.18, behind the service at 172.30.12.5:8443.\n\n## Escalation\n\nPage the owner, [REDACTED:email], or call [REDACTED:phone]. Alerts also go to\npayments-oncall@example.com, which is a shared list. If nobody answers, call\n[REDACTED:phone] and quote the incident number 1703419200000.\n\n## Diagnosis\n\nA customer reported a failed payment with card [REDACTED:card] and IBAN\n[REDACTED:iban]. Never paste customer details into the incident channel; the card\n4111 1111 1111 1112 in the old ticket was mistyped and is not a real number.\n\nThe customer's ID numbers, [REDACTED:ssn] and [REDACTED:aadhaar], were attached by mistake.\n\nCheck the gateway's token:\n\n```shell\ncurl -H \"Authorization: Bearer [REDACTED:jwt]\" \\\n  https://10.128.4.17:8443/health\n```\n\n## Mitigation\n\nRotate the deploy key:\n\n```text\n[REDACTED:private_key]\n```\n\nThen restart the gateway at commit 1f2ee10414166b51c494e4a6fb90a74056c2b455, image digest\nsha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f, at\n2026-12-24T09:15:14Z. The AWS key [REDACTED:aws_key] and the token\n[REDACTED:github_token] in the old runbook were revoked; delete them anyway.\n",
+      "counts": {
+        "aadhaar": 1,
+        "aws_key": 1,
+        "card": 1,
+        "email": 1,
+        "github_token": 1,
+        "iban": 1,
+        "ip": 1,
+        "jwt": 1,
+        "phone": 2,
+        "private_key": 1,
+        "ssn": 1
+      }
+    }
+  }
+}

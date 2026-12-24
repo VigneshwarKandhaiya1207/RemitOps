@@ -25,6 +25,7 @@ dependencies = [
   "celery[redis]>=5.7",
   "flower>=2.2",
   "markdown-it-py>=4.4.0",
+  "phonenumbers>=9.0.46",
 ]
 
 [dependency-groups]
