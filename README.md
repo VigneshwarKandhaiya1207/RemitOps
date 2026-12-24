@@ -4,7 +4,7 @@
 
 RemitOps is a public reference implementation of governed AI agents for IT operations: multi-agent incident triage and remediation where every permission check and guardrail is enforced deterministically in code, never delegated to the language model.
 
-> **Status:** the foundation and sign-in are in place; what is still planned is marked as such. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
+> **Status:** the foundation, sign-in, permission checks on every route, row-level security for runbooks and the background workers are in place; what is still planned is marked as such. See the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md), the [product requirements](docs/PRD.md) and the [technical design](docs/superpowers/specs/2026-12-20-remitops-design.md).
 
 ## The model proposes, code decides
 
@@ -12,11 +12,11 @@ An agent that investigates incidents for people with different permissions must 
 
 | Layer | Enforces | Status |
 |---|---|---|
-| 0. Import contracts | Agent code cannot import the code that performs actions | **In place**, checked in CI (below) |
-| 1. Route dependency | Every API route requires an authenticated user with the right role | Sign-in **in place**; roles planned (S1-10) |
+| 0. Import contracts | Agent code cannot import the code that performs actions | **In place** since S0-2, checked in CI (below) |
+| 1. Route dependency | Every API route requires an authenticated user with the right role | **In place** since S1-10: each route names its permission, and every refusal is audited |
 | 2. Tool visibility | The model is only shown the tools the user's role allows | Planned (S4-5) |
 | 3. Tool call re-check | Every tool call is checked again, with its arguments, before it runs | Planned (S4-6) |
-| 4. Row-level security | Postgres returns only rows the user may see, whatever query runs | Planned (S2-2, S2-3) |
+| 4. Row-level security | Postgres returns only rows the user may see, whatever query runs | **In place** since S2-3, for runbooks |
 
 ## What exists today
 
@@ -35,7 +35,7 @@ An agent that investigates incidents for people with different permissions must 
 - **`GET /api/v1/me`**: the signed-in user's roles, teams and permissions under the active policy version, and the CSRF token. The web UI will use the permissions only to decide what to show; every request is still checked. Everything under `/api/v1` requires a session.
 - **Permission checks on every route**: each route under `/api` names the permission it needs, or says that any signed-in user may call it. If one says neither, the API does not start. A refusal answers 403 without saying what is missing, and is logged with the user, the permission, the reason and the policy version.
 - **`GET /api/v1/admin/policy`**: the active policy with its version and fingerprint, for administrators only.
-- **Knowledge tables** for runbooks: sources (open-source ones with their licence and the commit fetched, or the company's own), documents, who may read each one, and their chunks with a full-text index. Row-level security is on and forced, with no rules yet, so nothing can read their content, not even the tables' owner.
+- **Knowledge tables** for runbooks: sources (open-source ones with their licence and the commit fetched, or the company's own), documents, who may read each one, and their chunks with a full-text index. Row-level security is on and forced, so not even the tables' owner reads their content without a rule that allows it.
 - **Who is asking, in every transaction**: one helper sets the user's subject, roles, teams and capabilities, and a time limit, for that transaction only, so nothing is left for the next user of a pooled connection. A test lists the few places allowed to open a transaction without it.
 - **Row-level security for runbooks**: Postgres itself returns only the documents and chunks a user may read, through access entries naming their team, their role or them, and only when the policy lets them read runbooks. Each demo user's view is tested in full.
 - **Declared sources only**: [`sources/sources.yaml`](sources/sources.yaml) lists the three open-source runbook collections RemitOps may read, each pinned to a full commit, with an allowed licence and who may read it. A source that is not certain is refused, and [`SOURCES.md`](SOURCES.md) credits each one.
