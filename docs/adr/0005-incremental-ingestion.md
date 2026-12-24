@@ -22,9 +22,9 @@ The original design compared one SHA-256 hash per document and relied on the Red
 ## Decision
 
 1. **A document is identified by its source and its path** (`UNIQUE (source_id, path)`, as today). A renamed file is a removal and an addition.
-2. **Each document records what it was made from:** the file's **Git blob hash** (from the tree), its **SHA-256 content hash** (as today), the **chunker version** (ADR-0004) and the **redaction patterns version**.
-3. **A file is unchanged** when its Git blob hash, the chunker version and the redaction version all equal the stored ones. An unchanged file is **not downloaded, not parsed and not written**. The fetcher is given the stored blob hashes and skips those files.
-4. **A changed file** (new blob hash) is downloaded, hash-checked, parsed, chunked and redacted again. Its `version` goes up by one when its content changed; a new chunker or redaction version re-chunks it without a new content version.
+2. **Each document records what it was made from:** the file's **Git blob hash** (from the tree), its **SHA-256 content hash** (as today), the **chunking key** and the **redaction patterns version**. The chunking key is everything the chunks depend on besides the text: the chunker version (ADR-0004), the three limits and the token counter, for example `chunker=1;target=500;overlap=0.15;merge=100;tokens=estimate`. The limits are settings, so a version alone would miss a change to them.
+3. **A file is unchanged** when its Git blob hash, the chunking key and the redaction version all equal the stored ones. An unchanged file is **not downloaded, not parsed and not written**. The fetcher is given the stored blob hashes and skips those files.
+4. **A changed file** (new blob hash) is downloaded, hash-checked, parsed, chunked and redacted again. Its `version` goes up by one when its content changed; a new chunking key or redaction version re-chunks it without a new content version.
 5. **Each chunk records the SHA-256 of the exact text that is embedded**: the heading prefix and the redacted content (ADR-0004, rule 7). This is the same hash as the embedding cache key, so the two can never disagree.
 6. **Re-chunking a document reconciles its chunks by that hash.** A new chunk whose hash matches an old chunk of the same document keeps the old row, its ID and its embeddings; only its position is updated. Old chunks with no match are deleted, which removes their embeddings. New chunks with no match are inserted and embedded. Identical text appearing twice in one document is matched in order.
 7. **A file gone from the folder, or a source gone from `sources.yaml`,** has its documents removed, with their chunks, access entries and embeddings.
@@ -37,9 +37,9 @@ The original design compared one SHA-256 hash per document and relied on the Red
 - A second run of the same commit downloads nothing and changes nothing, which tests can check directly.
 - The Redis embedding cache becomes a second line: it still saves calls for identical text in another document, or text that was deleted and comes back, but correctness and cost no longer depend on it.
 - Changing the chunker or the redaction patterns re-processes the whole corpus, deliberately. Both versions must be bumped whenever their behaviour changes; a test pins each version to a fixture's output, so a behaviour change without a version change fails.
-- A migration adds `documents.git_blob_sha`, `documents.chunker_version`, `documents.redaction_version` and `chunks.content_hash`. `UNIQUE (document_id, ordinal)` must become deferrable, so that kept chunks can be renumbered inside the transaction.
+- Migration 0009 adds `documents.chunking`, `documents.redaction`, `chunks.content_hash` and `chunks.heading_text` (the path as one string, kept equal to it by a check, because a generated full-text column cannot call `array_to_string`); `documents.git_blob_sha` follows with the fetcher change (S2-6d). `UNIQUE (document_id, ordinal)` must become deferrable, so that kept chunks can be renumbered inside the transaction.
 - The fetcher's interface gains the stored blob hashes. A skipped file is never read, so its licence and content are trusted from the run that first stored it; the licence file itself is always fetched and checked.
-- Statement-level triggers fire even for statements that change no rows. The corpus-generation trigger must count the changed rows (through its transition tables) or the ingest code must not issue empty statements, or decision 8 does not hold.
+- Statement-level triggers fire even for statements that change no rows. The corpus-generation trigger must count the changed rows (through its transition tables) or the ingest code must not issue empty statements, or decision 8 does not hold. The ingest code issues none (S2-6c).
 
 ## Alternatives considered
 

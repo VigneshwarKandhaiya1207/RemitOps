@@ -45,6 +45,7 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 COPY policy ./policy
 COPY sources ./sources
+COPY guardrails ./guardrails
 
 USER 10001
 EXPOSE 8000

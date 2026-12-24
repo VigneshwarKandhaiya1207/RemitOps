@@ -68,6 +68,9 @@ def test_the_task_ingests_the_source_it_names_and_logs_the_counts(
         "removed": 0,
         "unchanged": 5,
         "skipped": {},
+        "rechunked": 0,
+        "chunks": {"added": 0, "kept": 0, "removed": 0},
+        "redacted": {},
         "log_level": "info",
     } in logs
 

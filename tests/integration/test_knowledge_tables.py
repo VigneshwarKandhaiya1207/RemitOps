@@ -47,9 +47,11 @@ def add_runbook(admin: Conn, path: str = "runbooks/restart.md") -> str:
         (document[0],),
     )
     admin.execute(
-        "INSERT INTO remitops.chunks (document_id, ordinal, heading_path, content)"
-        " VALUES (%s, 0, ARRAY['Checkout', 'Restart'], 'Restart the pods one at a time.')",
-        (document[0],),
+        "INSERT INTO remitops.chunks"
+        " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
+        " VALUES (%s, 0, ARRAY['Checkout', 'Restart'], %s, 'Restart the pods one at a time.',"
+        " repeat('0', 64))",
+        (document[0], "Checkout \u203a Restart"),
     )
     return str(document[0])
 

@@ -295,3 +295,45 @@ def test_placeholder_client_secret_rejected_outside_local(oidc_env: pytest.Monke
     oidc_env.setenv("REMITOPS_OIDC__CLIENT_SECRET", "change-me-local-only-bff-secret")
     with pytest.raises(ValidationError, match="placeholder"):
         load()
+
+
+# --- Knowledge: how runbooks are chunked and redacted -------------------------------------------
+
+
+def test_chunking_and_redaction_have_working_defaults(env: pytest.MonkeyPatch) -> None:
+    settings = load()
+
+    assert (
+        settings.knowledge.chunk_target_tokens,
+        settings.knowledge.chunk_overlap,
+        settings.knowledge.chunk_merge_below_tokens,
+    ) == (500, 0.15, 100)
+    assert settings.redaction_path == Path("guardrails/redaction.yaml")
+
+
+def test_chunk_limits_come_from_the_environment(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_KNOWLEDGE__CHUNK_TARGET_TOKENS", "300")
+    env.setenv("REMITOPS_KNOWLEDGE__CHUNK_OVERLAP", "0.1")
+
+    knowledge = load().knowledge
+
+    assert (knowledge.chunk_target_tokens, knowledge.chunk_overlap) == (300, 0.1)
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("CHUNK_TARGET_TOKENS", "0"),
+        ("CHUNK_OVERLAP", "-0.1"),
+        ("CHUNK_OVERLAP", "0.5"),
+        ("CHUNK_MERGE_BELOW_TOKENS", "-1"),
+        ("CHUNK_MERGE_BELOW_TOKENS", "500"),  # not below the target
+    ],
+)
+def test_chunk_limits_that_cannot_work_are_refused(
+    env: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    env.setenv(f"REMITOPS_KNOWLEDGE__{variable}", value)
+
+    with pytest.raises(ValidationError):
+        load()

@@ -1,6 +1,6 @@
 """Ingesting one source: fetch it at its pinned commit, then write what changed, as one change.
 
-    summary = await ingest(source, engine, http)
+    summary = await ingest(source, engine, http, preparer)
 
 The engine connects as remitops_ingest, the only role that writes runbooks. The database checks
 every row it writes against the registry that setup wrote (migration 0007), so this module
@@ -17,8 +17,13 @@ and readers from the registry so that the code and the check agree.
    a broken deployment: the run is refused, not guessed.
 4. Each file is compared with the stored document of the same path: new ones are added with the
    registry's readers, changed ones get a new version, documents whose file is gone are removed
-   with their access entries, and the rest is not touched.
-5. The audit entry, knowledge.ingested, holds counts only, and is saved with the documents.
+   with their access entries and chunks, and the rest is not touched.
+5. A new or changed file, or one whose chunks were made with other keys (another chunker,
+   other limits, another redaction version), is redacted and chunked again (preparation.py).
+   Its chunks are matched to the stored ones by hash: a match keeps its row and is moved only if
+   its place changed, so a run that changes nothing writes no row (ADR-0005). A new key alone
+   does not give the document a new version: its runbook did not change.
+6. The audit entry, knowledge.ingested, holds counts only, and is saved with the documents.
 
 A source the fetcher refuses for good (a wrong licence, a hash that does not match) is recorded
 as knowledge.refused in a transaction of its own, then the error is raised again. An error that
@@ -26,6 +31,7 @@ may pass (a timeout, a rate limit) records nothing: the task tries again, and on
 attempt would only be noise.
 """
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remitops.audit.log import append
 from remitops.knowledge.github import Fetched, FetchedFile, FetchError, Limits, fetch_source
+from remitops.knowledge.preparation import Prepared, Preparer, StoredChunk, reconcile, stale
 from remitops.knowledge.sources import Source, load_sources
 
 LOCK_TIMEOUT_MS = 60_000
@@ -71,6 +78,10 @@ class Summary:
     removed: int
     unchanged: int
     skipped: dict[str, int] = field(default_factory=dict)  # files the fetcher skipped, by reason
+    rechunked: int = 0  # unchanged files chunked again, for another chunking or redaction key
+    # Chunks of the documents written; a removed document's chunks go with it, uncounted.
+    chunks: dict[str, int] = field(default_factory=lambda: {"added": 0, "kept": 0, "removed": 0})
+    redacted: dict[str, int] = field(default_factory=dict)  # by kind, in the files processed
 
 
 def compare(files: Iterable[FetchedFile], stored: Mapping[str, str]) -> Plan:
@@ -107,11 +118,15 @@ _REGISTERED = text(
 _READERS = text(
     "SELECT grantee_type, grantee FROM remitops.source_readers WHERE source_id = :source_id"
 )
-_STORED = text("SELECT path, content_hash FROM remitops.documents WHERE source_id = :source_id")
+_STORED = text(
+    "SELECT id, path, content_hash, chunking, redaction"
+    " FROM remitops.documents WHERE source_id = :source_id"
+)
 _ADD = text(
     "INSERT INTO remitops.documents"
-    " (source_id, path, title, classification, owner_team, content_hash)"
-    " VALUES (:source_id, :path, :title, :classification, :owner_team, :content_hash)"
+    " (source_id, path, title, classification, owner_team, content_hash, chunking, redaction)"
+    " VALUES (:source_id, :path, :title, :classification, :owner_team, :content_hash,"
+    " :chunking, :redaction)"
     " RETURNING id"
 )
 _GRANT = text(
@@ -120,8 +135,25 @@ _GRANT = text(
 )
 _CHANGE = text(
     "UPDATE remitops.documents SET title = :title, content_hash = :content_hash,"
-    " version = version + 1, updated_at = now()"
-    " WHERE source_id = :source_id AND path = :path"
+    " chunking = :chunking, redaction = :redaction, version = version + 1, updated_at = now()"
+    " WHERE id = :id"
+)
+# The same runbook, chunked again: no new version.
+_RECHUNK = text(
+    "UPDATE remitops.documents SET title = :title, chunking = :chunking, redaction = :redaction,"
+    " updated_at = now() WHERE id = :id"
+)
+_CHUNKS = text(
+    "SELECT id, ordinal, content_hash FROM remitops.chunks WHERE document_id = :document_id"
+)
+# Kept chunks may swap places; their uniqueness is then checked when the transaction commits.
+_DEFER = text("SET CONSTRAINTS remitops.chunks_document_ordinal DEFERRED")
+_DROP_CHUNK = text("DELETE FROM remitops.chunks WHERE id = :id")
+_MOVE_CHUNK = text("UPDATE remitops.chunks SET ordinal = :ordinal WHERE id = :id")
+_ADD_CHUNK = text(
+    "INSERT INTO remitops.chunks"
+    " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
+    " VALUES (:document_id, :ordinal, :heading_path, :heading_text, :content, :content_hash)"
 )
 # Removes the document's access entries too (ON DELETE CASCADE).
 _REMOVE = text("DELETE FROM remitops.documents WHERE source_id = :source_id AND path = :path")
@@ -131,6 +163,7 @@ async def ingest(
     source: Source,
     engine: AsyncEngine,
     http: httpx2.AsyncClient,
+    preparer: Preparer,
     *,
     limits: Limits | None = None,
     lock_timeout_ms: int = LOCK_TIMEOUT_MS,
@@ -154,11 +187,15 @@ async def ingest(
                 )
         raise
     async with engine.begin() as connection:
-        return await write(connection, fetched, lock_timeout_ms=lock_timeout_ms)
+        return await write(connection, fetched, preparer, lock_timeout_ms=lock_timeout_ms)
 
 
 async def write(
-    connection: AsyncConnection, fetched: Fetched, *, lock_timeout_ms: int = LOCK_TIMEOUT_MS
+    connection: AsyncConnection,
+    fetched: Fetched,
+    preparer: Preparer,
+    *,
+    lock_timeout_ms: int = LOCK_TIMEOUT_MS,
 ) -> Summary:
     """Write the fetched source within the caller's transaction, under the source's lock."""
     source = fetched.source
@@ -174,23 +211,34 @@ async def write(
     }
     _check(source, registered, readers)
 
-    stored = {
-        path: content_hash
-        for path, content_hash in await connection.execute(_STORED, {"source_id": source_id})
-    }
+    rows = (await connection.execute(_STORED, {"source_id": source_id})).all()
+    stored = {row.path: row.content_hash for row in rows}
+    document_ids = {row.path: row.id for row in rows}
     plan = compare(fetched.files, stored)
+    by_path = {file.path: file for file in fetched.files}
+    rechunk = stale(
+        (by_path[path] for path in plan.unchanged),
+        {row.path: (row.chunking, row.redaction) for row in rows},
+        preparer.keys,
+    )
+    chunks = _ChunkWriter(connection)
+    chunking, redaction = preparer.keys
+
     for file in plan.added:
+        prepared = chunks.prepare(preparer, file)
         document_id = (
             await connection.execute(
                 _ADD,
                 {
                     "source_id": source_id,
                     "path": file.path,
-                    "title": file.title,
+                    "title": prepared.title,
                     # The registry's, never the file's: the database checks the same (0007).
                     "classification": registered.classification,
                     "owner_team": registered.owner_team,
                     "content_hash": file.content_hash,
+                    "chunking": chunking,
+                    "redaction": redaction,
                 },
             )
         ).scalar_one()
@@ -201,17 +249,18 @@ async def write(
                 for grantee_type, grantee in sorted(readers)
             ],
         )
-    for file in plan.changed:
-        await connection.execute(
-            _CHANGE,
-            {
-                "source_id": source_id,
-                "path": file.path,
-                "title": file.title,
-                "content_hash": file.content_hash,
-            },
-        )
-    for path in plan.removed:
+        await chunks.write(document_id, prepared, new=True)
+    for statement, files in ((_CHANGE, plan.changed), (_RECHUNK, rechunk)):
+        for file in files:
+            prepared = chunks.prepare(preparer, file)
+            document_id = document_ids[file.path]
+            values = {"id": document_id, "title": prepared.title, "chunking": chunking}
+            values["redaction"] = redaction
+            if statement is _CHANGE:
+                values["content_hash"] = file.content_hash
+            await connection.execute(statement, values)
+            await chunks.write(document_id, prepared, new=False)
+    for path in plan.removed:  # with its access entries and chunks (ON DELETE CASCADE)
         await connection.execute(_REMOVE, {"source_id": source_id, "path": path})
 
     summary = Summary(
@@ -220,8 +269,11 @@ async def write(
         added=len(plan.added),
         changed=len(plan.changed),
         removed=len(plan.removed),
-        unchanged=len(plan.unchanged),
+        unchanged=len(plan.unchanged) - len(rechunk),
         skipped=dict(fetched.skipped),
+        rechunked=len(rechunk),
+        chunks=dict(chunks.counts),
+        redacted=dict(sorted(chunks.redacted.items())),
     )
     await append(
         connection,
@@ -234,8 +286,62 @@ async def write(
         removed=summary.removed,
         unchanged=summary.unchanged,
         skipped=summary.skipped,
+        rechunked=summary.rechunked,
+        chunks=summary.chunks,
+        redacted=summary.redacted,
     )
     return summary
+
+
+class _ChunkWriter:
+    """Writes a document's chunks, touching only the rows that change, and counts what it did."""
+
+    def __init__(self, connection: AsyncConnection) -> None:
+        self.connection = connection
+        self.counts = {"added": 0, "kept": 0, "removed": 0}
+        self.redacted: Counter[str] = Counter()
+        self.deferred = False
+
+    def prepare(self, preparer: Preparer, file: FetchedFile) -> Prepared:
+        prepared = preparer.prepare(file)
+        self.redacted.update(prepared.redacted)
+        return prepared
+
+    async def write(self, document_id: Any, prepared: Prepared, *, new: bool) -> None:
+        old: list[StoredChunk] = []
+        if not new:
+            result = await self.connection.execute(_CHUNKS, {"document_id": document_id})
+            old = [StoredChunk(row.id, row.ordinal, row.content_hash) for row in result]
+        change = reconcile(old, prepared.chunks)
+
+        # No statement without rows: an empty one would still fire statement-level triggers.
+        if change.removed:
+            await self.connection.execute(_DROP_CHUNK, [{"id": i} for i in change.removed])
+        if change.moved:
+            if not self.deferred:
+                await self.connection.execute(_DEFER)
+                self.deferred = True
+            await self.connection.execute(
+                _MOVE_CHUNK, [{"id": i, "ordinal": ordinal} for i, ordinal in change.moved]
+            )
+        if change.added:
+            await self.connection.execute(
+                _ADD_CHUNK,
+                [
+                    {
+                        "document_id": document_id,
+                        "ordinal": chunk.ordinal,
+                        "heading_path": list(chunk.heading_path),
+                        "heading_text": chunk.heading_text,
+                        "content": chunk.content,
+                        "content_hash": chunk.content_hash,
+                    }
+                    for chunk in change.added
+                ],
+            )
+        self.counts["added"] += len(change.added)
+        self.counts["kept"] += change.kept
+        self.counts["removed"] += len(change.removed)
 
 
 async def _lock(connection: AsyncConnection, source: Source, timeout_ms: int) -> None:
