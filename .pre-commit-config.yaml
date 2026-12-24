@@ -25,6 +25,8 @@ repos:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
       - id: detect-private-key
+        # Fake keys that test the redaction detectors; see .gitleaks.toml.
+        exclude: ^(guardrails/redaction\.yaml|tests/fixtures/redaction/)
 
   # Secrets: passwords, tokens and keys in hundreds of formats, not only PEM private keys.
   - repo: https://github.com/gitleaks/gitleaks

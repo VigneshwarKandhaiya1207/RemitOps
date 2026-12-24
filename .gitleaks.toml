@@ -24,3 +24,14 @@ keywords = ["://"]
   regexes = [
     '''@(localhost|127\.0\.0\.1|db|h|host|cache|postgres|[a-z0-9-]+\.example|<[a-z-]+>)([:/]|$)''',
   ]
+
+# Fake secrets made as examples for the redaction detectors (guardrails/redaction.yaml) and its
+# fixtures: the detectors cannot be tested without text that looks like a secret. Only these two
+# paths are skipped; .gitleaksignore cannot be used, because its fingerprints name the commit,
+# which changes when a pull request is squashed. Never put a real secret in them.
+[[allowlists]]
+description = "Fake secrets that test the redaction detectors"
+paths = [
+  '''(^|[/\\])guardrails[/\\]redaction\.yaml$''',
+  '''(^|[/\\])tests[/\\]fixtures[/\\]redaction[/\\]''',
+]

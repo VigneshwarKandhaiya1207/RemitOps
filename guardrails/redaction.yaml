@@ -1,0 +1,149 @@
+# What is redacted from every runbook before it is stored or embedded (GRD-2).
+#
+# Each detector is a regular expression, optionally confirmed by a validator in code (a
+# checksum, a numbering plan, a decoded header). A match is replaced by [REDACTED:<replacement>].
+# Where two matches overlap, the one that starts first wins, then the longer, then the one
+# listed first.
+#
+# Every detector needs examples: text it must redact entirely, and text it must keep. They are
+# checked whenever the file is loaded, so a detector whose examples fail is never used.
+#
+# Raise the version whenever what is redacted changes: stored chunks record the version that
+# redacted them, and a new version redacts every document again.
+#
+# The secrets below are fake, made for these examples. This file and tests/fixtures/redaction/
+# are the only paths the secret scanners skip.
+
+version: "1"
+
+detectors:
+  # --- Personal data -------------------------------------------------------------------------
+
+  - id: email
+    kind: pii
+    replacement: email
+    # Addresses at domains reserved for examples (RFC 2606, RFC 6761) identify no one.
+    validator: email_domain
+    pattern: '(?<![\w.%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])'
+    examples:
+      redact: ["jane.doe@acme.io", "on-call+payments@corp.co.uk"]
+      keep: ["admin@example.com", "oncall@team.example", "user@ci.test", "root@localhost"]
+
+  - id: ipv4
+    kind: pii
+    replacement: ip
+    # Only globally routable addresses. Private, cluster, loopback, link-local, shared and
+    # documentation ranges appear in commands and identify no one.
+    validator: public_ip
+    pattern: '(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])'
+    examples:
+      redact: ["93.184.216.34", "81.2.69.160"]
+      keep: ["10.96.0.10", "192.168.1.10", "172.16.4.2", "127.0.0.1", "169.254.169.254",
+             "100.64.0.1", "192.0.2.15", "0.0.0.0", "999.1.1.1"]
+
+  - id: ipv6
+    kind: pii
+    replacement: ip
+    validator: public_ip
+    pattern: '(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])'
+    examples:
+      redact: ["2606:4700:4700::1111"]
+      keep: ["2001:db8::1", "fe80::1", "::1", "fd00::5", "12:30:45", "aa:bb:cc:dd:ee:ff"]
+
+  - id: card
+    kind: pii
+    replacement: card
+    # A known issuer prefix and the Luhn check digit: Luhn alone passes one number in ten.
+    validator: card
+    pattern: '(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])'
+    examples:
+      redact: ["4111 1111 1111 1111", "5555555555554444", "3782-822463-10005"]
+      keep: ["4111 1111 1111 1112", "1703419200000", "9111 1111 1111 1111"]
+
+  - id: phone
+    kind: pii
+    replacement: phone
+    # International format only, checked against the numbering plans (libphonenumber).
+    validator: phone
+    pattern: '(?<![\w+])\+\d[\d ().-]{6,18}\d(?!\w)'
+    examples:
+      redact: ["+91 98765 43210", "+1 650-253-0000"]
+      keep: ["+1 000 000 0000", "+0 123 456 789"]
+
+  - id: ssn
+    kind: pii
+    replacement: ssn
+    # US Social Security number, with hyphens; the ranges never issued are excluded.
+    pattern: '(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])'
+    examples:
+      redact: ["123-45-6789"]
+      keep: ["000-12-3456", "666-12-3456", "912-34-5678", "123-00-4567", "123-45-0000",
+             "2026-12-24"]
+
+  - id: aadhaar
+    kind: pii
+    replacement: aadhaar
+    # India's Aadhaar number: twelve digits, not starting with 0 or 1, with a Verhoeff check.
+    validator: verhoeff
+    pattern: '(?<![\d-])[2-9]\d{3}([ -]?)\d{4}\1\d{4}(?![\d-])'
+    examples:
+      redact: ["2345 6789 0124", "234567890124"]
+      keep: ["2345 6789 0123", "1234 5678 9012"]
+
+  - id: iban
+    kind: pii
+    replacement: iban
+    # International bank account number, with its mod-97 check.
+    validator: iban
+    pattern: '(?<![A-Z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?(?![A-Z0-9])'
+    examples:
+      redact: ["GB82 WEST 1234 5698 7654 32", "DE89370400440532013000"]
+      keep: ["GB82 WEST 1234 5698 7654 33"]
+
+  # --- Secrets -------------------------------------------------------------------------------
+  # Known formats only. A generic high-entropy rule would redact commit hashes and image
+  # digests, which runbooks need.
+
+  - id: private_key
+    kind: secret
+    replacement: private_key
+    pattern: '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----'
+    examples:
+      redact:
+        - "-----BEGIN RSA PRIVATE KEY-----\nMIIEexampleNotARealKey\n-----END RSA PRIVATE KEY-----"
+        - "-----BEGIN PRIVATE KEY-----\nMIIEexampleNotARealKey\n-----END PRIVATE KEY-----"
+      keep: ["-----BEGIN PUBLIC KEY-----\nMIIBexample\n-----END PUBLIC KEY-----"]
+
+  - id: jwt
+    kind: secret
+    replacement: jwt
+    # The header must decode to a JSON object naming its algorithm.
+    validator: jwt
+    pattern: '(?<![\w-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*(?![\w-])'
+    examples:
+      redact: ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJleGFtcGxlLXVzZXIifQ.c2lnbmF0dXJlLW5vdC1yZWFs"]
+      keep: ["eyJraW5kIjoiZXhhbXBsZSJ9.eyJzdWIiOiJ4In0.c2ln"]
+
+  - id: aws_access_key
+    kind: secret
+    replacement: aws_key
+    pattern: '(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])'
+    examples:
+      redact: ["AKIAIOSFODNN7EXAMPLE"]
+      keep: ["AKIA1234", "AKIAIOSFODNN7EXAMPLEX"]
+
+  - id: github_token
+    kind: secret
+    replacement: github_token
+    pattern: '(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82})(?!\w)'
+    examples:
+      redact: ["ghp_exampleExampleExampleExampleExample1"]
+      keep: ["ghp_short", "ghx_exampleExampleExampleExampleExample1"]
+
+  - id: slack_token
+    kind: secret
+    replacement: slack_token
+    pattern: '(?<![\w-])xox[abprs]-[A-Za-z0-9-]{10,}'
+    examples:
+      redact: ["xoxb-0000000000-example-not-a-token"]
+      keep: ["xoxz-0000000000-example", "xoxb-short"]
