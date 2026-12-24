@@ -127,6 +127,12 @@ async def fetch_source(source: Source, http: httpx2.AsyncClient, limits: Limits)
     return Fetched(source, tuple(files), dict(skipped))
 
 
+def body_of(text: str) -> str:
+    """The text after the front matter, or all of it when there is none."""
+    front = _FRONT_MATTER.match(text)
+    return text[front.end() :] if front else text
+
+
 def title_of(path: str, text: str) -> str:
     """The front matter's title, else the first level-one heading, else the file's name.
 
