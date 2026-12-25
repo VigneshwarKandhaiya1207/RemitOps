@@ -6,6 +6,10 @@ the registry of sources and readers, which setup writes from sources/sources.yam
 security stays forced, and the database checks every row it writes: a document's owner team and
 classification must be its source's, and an access entry must name one of its source's readers.
 So even with these credentials, nobody can grant a runbook to an extra team.
+
+Nor can a written row be moved to where other readers would see it: the role may update only
+the columns ingestion writes (migration 0010), never a document's source, a chunk's document or
+an access entry.
 """
 
 from collections.abc import Iterator
@@ -40,6 +44,29 @@ REGISTERED = Source.model_validate(
         "readers": {"teams": ["storefront"], "roles": ["auditor"]},
     }
 )
+
+
+# Same owner team and classification as REGISTERED, so the document check alone cannot tell the
+# two apart: only the readers differ.
+PLATFORM_ONLY = Source.model_validate(
+    {
+        **REGISTERED.model_dump(mode="json"),
+        "name": "platform-runbooks",
+        "repository": "example-org/platform-runbooks",
+        "readers": {"teams": ["platform"]},
+    }
+)
+
+# What ingestion updates, and nothing else (migration 0010).
+UPDATABLE = [
+    ("chunks", "ordinal"),
+    ("documents", "chunking"),
+    ("documents", "content_hash"),
+    ("documents", "redaction"),
+    ("documents", "title"),
+    ("documents", "updated_at"),
+    ("documents", "version"),
+]
 
 
 def register(settings: BootstrapSettings, sources: list[Source]) -> None:
@@ -124,12 +151,20 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
         " WHERE grantee = %s AND table_name <> ALL (%s) ORDER BY 1, 2, 3",
         (INGEST_ROLE, [*TABLES, "source_readers"]),
     ).fetchall()
+    # A table-wide grant shows on every column too, so only UPDATE is read here: it must be
+    # granted column by column.
+    updatable = admin.execute(
+        "SELECT table_name, column_name FROM information_schema.column_privileges"
+        " WHERE grantee = %s AND privilege_type = 'UPDATE' ORDER BY 1, 2",
+        (INGEST_ROLE,),
+    ).fetchall()
 
     assert dict(tables) == {
         "sources": "SELECT",
         "source_readers": "SELECT",
-        **{table: "DELETE,INSERT,SELECT,UPDATE" for table in WITH_CONTENT},
+        **{table: "DELETE,INSERT,SELECT" for table in WITH_CONTENT},
     }
+    assert updatable == UPDATABLE
     # Adding audit entries, and only the columns a writer may choose (migration 0008).
     assert columns == [
         ("audit_log", "details", "INSERT"),
@@ -198,6 +233,73 @@ def test_a_written_document_cannot_be_moved_to_another_owner(ingest: Conn) -> No
         ingest.execute(
             "UPDATE remitops.documents SET owner_team = 'payments' WHERE id = %s", (document,)
         )
+
+
+def test_ingestion_may_update_what_a_run_writes(ingest: Conn) -> None:
+    document = add_runbook(ingest)
+
+    ingest.execute(
+        "UPDATE remitops.documents SET title = 'Restart', content_hash = %s, chunking = 'c',"
+        " redaction = 'r', version = version + 1, updated_at = now() WHERE id = %s",
+        (HASH, document),
+    )
+    ingest.execute("UPDATE remitops.chunks SET ordinal = 1 WHERE document_id = %s", (document,))
+
+    assert ingest.execute("SELECT version FROM remitops.documents").fetchone() == (2,)
+
+
+@pytest.fixture
+def ingest_two(admin: Conn, migrated: BootstrapSettings) -> Iterator[Conn]:
+    """The ingest role, with a second source of the same owner whose only reader is platform."""
+    register(migrated, [REGISTERED, PLATFORM_ONLY])
+    with psycopg.connect(
+        migrated.conninfo(), user=INGEST_ROLE, password=INGEST_PASSWORD, autocommit=True
+    ) as connection:
+        yield connection
+
+
+def test_a_document_cannot_be_moved_to_a_source_with_other_readers(ingest_two: Conn) -> None:
+    # The storefront team's access entry would stay on a document only platform may read.
+    document = add_runbook(ingest_two)
+
+    with pytest.raises(InsufficientPrivilege):
+        ingest_two.execute(
+            "UPDATE remitops.documents SET source_id ="
+            " (SELECT id FROM remitops.sources WHERE name = 'platform-runbooks') WHERE id = %s",
+            (document,),
+        )
+
+
+def test_a_chunk_cannot_be_moved_to_another_document(ingest_two: Conn) -> None:
+    add_runbook(ingest_two)
+    other = ingest_two.execute(
+        "INSERT INTO remitops.documents"
+        " (source_id, path, title, classification, owner_team, content_hash)"
+        " SELECT id, 'runbooks/other.md', 'Other', 'internal', 'storefront', %s"
+        " FROM remitops.sources WHERE name = 'platform-runbooks' RETURNING id",
+        (HASH,),
+    ).fetchone()
+    assert other is not None
+
+    with pytest.raises(InsufficientPrivilege):
+        ingest_two.execute("UPDATE remitops.chunks SET document_id = %s", (other[0],))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE remitops.document_acl SET grantee_type = 'role', grantee = 'auditor'",
+        "UPDATE remitops.document_acl SET grantee = grantee",
+    ],
+    ids=["to-another-reader", "even-unchanged"],
+)
+def test_an_access_entry_is_only_added_or_removed_never_updated(
+    ingest: Conn, statement: str
+) -> None:
+    add_runbook(ingest)
+
+    with pytest.raises(InsufficientPrivilege):
+        ingest.execute(statement)
 
 
 @pytest.mark.parametrize(

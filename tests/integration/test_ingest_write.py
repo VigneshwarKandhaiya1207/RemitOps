@@ -509,12 +509,15 @@ async def test_a_new_redaction_version_redacts_every_document_again(
     await run(engine, checkout(), preparer=EACH_SECTION)
     before, first = versions(admin), ids(admin)
     raised = tmp_path / "redaction.yaml"
-    raised.write_text(DETECTORS.read_text(encoding="utf-8").replace('version: "1"', 'version: "2"'))
+    shipped = f'version: "{REDACTOR.version}"'
+    text = DETECTORS.read_text(encoding="utf-8")
+    assert shipped in text
+    raised.write_text(text.replace(shipped, 'version: "next"'))
     redacted_again = Preparer(load_redactor(raised), ChunkLimits(merge_below_tokens=0))
 
     summary = await run(engine, checkout(), preparer=redacted_again)
 
-    assert keys(admin) == (EACH_SECTION.chunking, "2", 1)
+    assert keys(admin) == (EACH_SECTION.chunking, "next", 1)
     assert ids(admin) == first
     for chunk_id in first.values():  # nothing to redact, so the chunks are kept as they are
         assert versions(admin)[str(chunk_id)] == before[str(chunk_id)]

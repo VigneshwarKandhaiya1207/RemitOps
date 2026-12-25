@@ -5,8 +5,12 @@
 # Where two matches overlap, the one that starts first wins, then the longer, then the one
 # listed first.
 #
-# Every detector needs examples: text it must redact entirely, and text it must keep. They are
-# checked whenever the file is loaded, so a detector whose examples fail is never used.
+# A match its validator refuses is tried shorter, ending at a space inside it, so a card
+# followed by its expiry is still found. A pattern may name one group "value": then only that
+# group is replaced, and a secret's name stays readable.
+#
+# Every detector needs examples: text it must match whole and redact, and text it must keep.
+# They are checked whenever the file is loaded, so a detector whose examples fail is never used.
 #
 # Raise the version whenever what is redacted changes: stored chunks record the version that
 # redacted them, and a new version redacts every document again.
@@ -14,7 +18,7 @@
 # The secrets below are fake, made for these examples. This file and tests/fixtures/redaction/
 # are the only paths the secret scanners skip.
 
-version: "1"
+version: "2"
 
 detectors:
   # --- Personal data -------------------------------------------------------------------------
@@ -35,11 +39,12 @@ detectors:
     # Only globally routable addresses. Private, cluster, loopback, link-local, shared and
     # documentation ranges appear in commands and identify no one.
     validator: public_ip
-    pattern: '(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])'
+    # Not followed by a digit or by a dot and a digit: a full stop may end the sentence.
+    pattern: '(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)'
     examples:
       redact: ["93.184.216.34", "81.2.69.160"]
       keep: ["10.96.0.10", "192.168.1.10", "172.16.4.2", "127.0.0.1", "169.254.169.254",
-             "100.64.0.1", "192.0.2.15", "0.0.0.0", "999.1.1.1"]
+             "100.64.0.1", "192.0.2.15", "0.0.0.0", "999.1.1.1", "93.184.216.34.5"]
 
   - id: ipv6
     kind: pii
@@ -147,3 +152,46 @@ detectors:
     examples:
       redact: ["xoxb-0000000000-example-not-a-token"]
       keep: ["xoxz-0000000000-example", "xoxb-short"]
+
+  # Secrets known by the name before them: only the value is replaced.
+
+  - id: aws_secret_key
+    kind: secret
+    replacement: aws_secret_key
+    pattern: '(?i)(?<!\w)(?:aws_?)?secret_?access_?key["'']?[ \t]*[:=][ \t]*["'']?(?P<value>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])'
+    examples:
+      redact: ["aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+               "SecretAccessKey: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
+      keep: ["aws_secret_access_key = <your-secret-key>", "aws_secret_access_key = ${AWS_SECRET}"]
+
+  - id: bearer
+    kind: secret
+    replacement: bearer
+    # An opaque token of 20 characters or more; a JWT after it is counted as a jwt, listed first.
+    # It never ends in a dot, so a full stop after it stays in the sentence.
+    pattern: '(?<![\w-])Bearer[ \t]+(?P<value>[A-Za-z0-9._~+/-]{19,}[A-Za-z0-9_~+/-]=*)(?![\w~+/=-]|\.\w)'
+    examples:
+      redact: ["Bearer s3cr3tOpaqueTokenValue0123456789abcd"]
+      keep: ["Bearer $TOKEN", "Bearer <token>", "Bearer short-token", "bearer of bad news"]
+
+  - id: sk_key
+    kind: secret
+    replacement: sk_key
+    pattern: '(?<![\w-])sk-(?:proj-|ant-(?:api\d\d-)?)?[A-Za-z0-9_-]{20,}(?![\w-])'
+    examples:
+      redact: ["sk-proj-exampleExampleExampleExample0123", "sk-exampleExampleExampleEx01"]
+      keep: ["sk-short", "disk-pressure-eviction-threshold-hard", "task-runner-deployment-1"]
+
+  - id: password
+    kind: secret
+    replacement: password
+    # A value of 8 or more characters on the same line, not a placeholder: <...>, $VAR, ${...},
+    # {{...}}, [...] and (...) are kept, as is a key with nothing after it on its line. It holds
+    # no comma or semicolon and never ends in a dot, so the punctuation of a sentence stays.
+    pattern: '(?i)(?<![\w-])(?:[a-z0-9]+_)*(?:password|passwd|secret|client_secret|api_?key)["'']?[ \t]*[:=][ \t]*["'']?(?P<value>[^\s"'',;<>$\{\}\[\]()]{7,}[^\s"'',;.<>$\{\}\[\]()])'
+    examples:
+      redact: ["password: Sup3rS3cretValue!", "DB_PASSWORD=Sup3rS3cretValue",
+               "client_secret = 0a1b2c3d4e5f6a7b8c9d"]
+      keep: ["password: <your-password>", "password: ${DB_PASSWORD}", "password: $DB_PASSWORD",
+             "password: {{ .Values.db.password }}", "secretName: database-credentials",
+             "docker login --password-stdin", "The password: short", "password:"]

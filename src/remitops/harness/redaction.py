@@ -5,9 +5,16 @@ confirmed by a validator in code, such as a checksum, a numbering plan or a deco
 match becomes [REDACTED:<replacement>]; overlapping matches are settled the same way every time:
 the first to start wins, then the longer, then the one listed first.
 
+- A match the validator refuses is tried shorter, ending at each space inside it, longest first:
+  "4111 1111 1111 1111 12/27" is a card followed by an expiry. It is never cut inside a run of
+  characters, so a fragment of one longer number cannot pass a checksum by chance.
+- A pattern may name one group `value`: then only that group is replaced, so a secret's name
+  stays readable ("password: [REDACTED:password]"). No other group may be named.
+
 A detectors file is trusted only after its own examples pass: every text it lists to redact must
-come out as exactly its placeholder, and every text to keep must come out unchanged. So a
-detector that is wrong, or that catches another detector's look-alikes, is never used.
+match whole and come out as its placeholder (or with only its value replaced), and every text to
+keep must come out unchanged. So a detector that is wrong, or that catches another detector's
+look-alikes, is never used.
 
 Ingestion redacts each runbook before chunking it, so nothing that could identify a person, and
 no secret, reaches the database or an embedding provider. The agent's evidence and output are
@@ -172,12 +179,13 @@ VALIDATORS: dict[str, Callable[[str], bool]] = {
 # --- The detectors file ------------------------------------------------------------------------
 
 _NAME = r"^[a-z][a-z0-9_]*$"
+_VALUE = "value"  # the one group a pattern may name: only it is replaced
 
 
 class Examples(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    redact: tuple[str, ...] = Field(min_length=1)  # each must become exactly the placeholder
+    redact: tuple[str, ...] = Field(min_length=1)  # each is matched whole and redacted
     keep: tuple[str, ...] = Field(min_length=1)  # each must come out unchanged
 
 
@@ -200,6 +208,8 @@ class Detector(BaseModel):
             raise ValueError(f"not a regular expression: {error}") from error
         if compiled.search("") is not None:
             raise ValueError("matches the empty string, so it would match everywhere")
+        if extra := set(compiled.groupindex) - {_VALUE}:
+            raise ValueError(f"only a group named {_VALUE!r} may be named, not {sorted(extra)}")
         return pattern
 
     @field_validator("validator")
@@ -246,14 +256,24 @@ class Redactor:
             for d in detectors
         ]
 
+    def placeholder_for(self, detector: Detector, text: str) -> str | None:
+        """What a redact example must become, or None if the pattern does not match it whole."""
+        match = re.fullmatch(detector.pattern, text)
+        if match is None:
+            return None
+        start, end = _replaced(match)
+        return f"{text[:start]}[REDACTED:{detector.replacement}]{text[end:]}"
+
     def redact(self, text: str) -> Redacted:
         # Every confirmed match, ordered by where it starts, then the longer, then file order.
         found: list[tuple[int, int, int, int, str]] = []
         for order, (pattern, validator, replacement) in enumerate(self._compiled):
             for match in pattern.finditer(text):
-                start, end = match.span()
-                if end > start and (validator is None or validator(match.group())):
-                    found.append((start, start - end, order, end, replacement))
+                confirmed = _confirmed(pattern, validator, text, match)
+                if confirmed is not None:
+                    start, end = _replaced(confirmed)
+                    if end > start:
+                        found.append((start, start - end, order, end, replacement))
         found.sort()
 
         parts: list[str] = []
@@ -267,6 +287,33 @@ class Redactor:
             position = end
         parts.append(text[position:])
         return Redacted("".join(parts), dict(sorted(counts.items())))
+
+
+def _confirmed(
+    pattern: re.Pattern[str],
+    validator: Callable[[str], bool] | None,
+    text: str,
+    match: re.Match[str],
+) -> re.Match[str] | None:
+    """The match, or the longest shorter one ending at a space inside it, that the validator
+    accepts. The pattern must match the shorter text whole; what follows it is that space, which
+    no pattern's closing check refuses."""
+    if validator is None or validator(match.group()):
+        return match
+    start = match.start()
+    for end in range(match.end() - 1, start, -1):
+        if text[end].isspace() and not text[end - 1].isspace():
+            shorter = pattern.fullmatch(text, start, end)
+            if shorter is not None and validator(shorter.group()):
+                return shorter
+    return None
+
+
+def _replaced(match: re.Match[str]) -> tuple[int, int]:
+    """The part of a match that is replaced: its value group if it has one, or all of it."""
+    if _VALUE in match.re.groupindex and match.group(_VALUE) is not None:
+        return match.span(_VALUE)
+    return match.span()
 
 
 def load_redactor(path: Path) -> Redactor:
@@ -288,12 +335,13 @@ def load_redactor(path: Path) -> Redactor:
 
     redactor = Redactor(file.version, file.detectors)
     for detector in file.detectors:
-        placeholder = f"[REDACTED:{detector.replacement}]"
         for text in detector.examples.redact:
+            expected = redactor.placeholder_for(detector, text)
             result = redactor.redact(text).text
-            if result != placeholder:
+            if expected is None or result != expected:
                 raise RedactionError(
-                    f"{path}: detector {detector.id!r} must redact {text!r} whole, not {result!r}"
+                    f"{path}: detector {detector.id!r} must match {text!r} whole and redact it"
+                    f" to {expected!r}, not {result!r}"
                 )
         for text in detector.examples.keep:
             result = redactor.redact(text).text
