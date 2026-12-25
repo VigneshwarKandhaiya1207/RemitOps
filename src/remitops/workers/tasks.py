@@ -63,7 +63,9 @@ def ingest_source(source_name: str) -> None:
         skipped=summary.skipped,
         rechunked=summary.rechunked,
         chunks=summary.chunks,
-        redacted=summary.redacted,
+        # As [kind, count] pairs: kinds such as "password" or "github_token" are names the log
+        # masking hides when they are keys, and a count is never a secret. The audit has the dict.
+        redacted=[[kind, count] for kind, count in summary.redacted.items()],
     )
 
 

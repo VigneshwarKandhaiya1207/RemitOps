@@ -15,9 +15,10 @@ from remitops.harness.redaction import load_redactor
 
 SHIPPED = load_redactor(Path(__file__).parents[3] / "guardrails" / "redaction.yaml")
 
-# (text, what it must become, the replacement counted or None)
+# (text, what it must become, the replacement counted or None). A detector with a value group
+# replaces only that group, so its expected text keeps the secret's name.
 PLANTED = [
-    (text, f"[REDACTED:{d.replacement}]", d.replacement)
+    (text, SHIPPED.placeholder_for(d, text), d.replacement)
     for d in SHIPPED.detectors
     for text in d.examples.redact
 ]

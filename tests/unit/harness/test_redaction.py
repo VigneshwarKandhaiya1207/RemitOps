@@ -4,6 +4,7 @@ The secret values used here come from the examples in guardrails/redaction.yaml,
 holds one; that file and tests/fixtures/redaction/ are the only paths the secret scanners skip.
 """
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -35,8 +36,8 @@ def example(detector_id: str) -> str:
 # --- The shipped detectors ---------------------------------------------------------------------
 
 
-def test_the_shipped_detectors_load_at_version_one() -> None:
-    assert SHIPPED.version == "1"
+def test_the_shipped_detectors_load_at_version_two() -> None:
+    assert SHIPPED.version == "2"
     assert [d.id for d in SHIPPED.detectors] == [
         "email",
         "ipv4",
@@ -51,6 +52,10 @@ def test_the_shipped_detectors_load_at_version_one() -> None:
         "aws_access_key",
         "github_token",
         "slack_token",
+        "aws_secret_key",
+        "bearer",
+        "sk_key",
+        "password",
     ]
 
 
@@ -70,8 +75,19 @@ EXAMPLES = [
 def test_every_example_is_redacted_whole_or_kept_as_written(
     detector: str, replacement: str, text: str, kind: str
 ) -> None:
-    expected = f"[REDACTED:{replacement}]" if kind == "redact" else text
-    assert redact(text).text == expected
+    assert redact(text).text == expected(detector, text, kind)
+
+
+def expected(detector_id: str, text: str, kind: str) -> str:
+    """A redact example becomes its placeholder, or only its `value` group does, if it has one."""
+    if kind == "keep":
+        return text
+    found = next(d for d in SHIPPED.detectors if d.id == detector_id)
+    placeholder = f"[REDACTED:{found.replacement}]"
+    match = re.fullmatch(found.pattern, text)
+    if match is None or "value" not in match.groupdict():
+        return placeholder
+    return text[: match.start("value")] + placeholder + text[match.end("value") :]
 
 
 def test_personal_data_in_a_sentence_is_replaced_by_its_kind() -> None:
@@ -94,6 +110,86 @@ def test_secrets_are_redacted_in_a_runbook_line() -> None:
     line = f"export TOKEN={example('github_token')} # do not commit"
 
     assert redact(line).text == "export TOKEN=[REDACTED:github_token] # do not commit"
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("Blocked 93.184.216.34.", "Blocked [REDACTED:ip]."),
+        ("from 93.184.216.34, then", "from [REDACTED:ip], then"),
+        ("(93.184.216.34)", "([REDACTED:ip])"),
+        ("93.184.216.34:443", "[REDACTED:ip]:443"),
+        ("1.2.3.4.5", "1.2.3.4.5"),  # five numbers: a version, not an address
+    ],
+    ids=["sentence-end", "comma", "brackets", "port", "five-numbers"],
+)
+def test_an_address_is_found_whatever_punctuation_follows(text: str, redacted: str) -> None:
+    assert redact(text).text == redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("card 4111 1111 1111 1111 12/27", "card [REDACTED:card] 12/27"),
+        ("call +91 98765 43210 24 hours", "call [REDACTED:phone] 24 hours"),
+        ("41111111111111112", "41111111111111112"),  # one number: never cut inside it
+    ],
+    ids=["card-then-expiry", "phone-then-hours", "no-cut-inside-a-number"],
+)
+def test_a_match_too_long_to_validate_is_tried_shorter_at_spaces(text: str, redacted: str) -> None:
+    assert redact(text).text == redacted
+
+
+@pytest.mark.parametrize("detector_id", ["aws_secret_key", "bearer", "password"])
+def test_a_secret_after_its_name_keeps_the_name(detector_id: str) -> None:
+    line = example(detector_id)
+    name = re.split(r"[:=\s]", line)[0]
+
+    redacted = redact(f"  {line}  # rotate").text
+
+    assert redacted.startswith(f"  {name}")
+    assert f"[REDACTED:{detector_id}]" in redacted
+    assert redacted.endswith("  # rotate")
+
+
+@pytest.mark.parametrize("detector_id", ["aws_secret_key", "bearer", "password"])
+@pytest.mark.parametrize("after", [".", ", then", ";\tthen", ". Then", ")"])
+def test_a_secret_value_stops_before_the_punctuation_after_it(detector_id: str, after: str) -> None:
+    line = example(detector_id)
+    found = next(d for d in SHIPPED.detectors if d.id == detector_id)
+
+    assert redact(f"({line}{after}").text == f"({SHIPPED.placeholder_for(found, line)}{after}"
+
+
+def test_an_api_key_is_redacted_whole_in_a_line() -> None:
+    assert redact(f"key={example('sk_key')} ok").text == "key=[REDACTED:sk_key] ok"
+
+
+def test_a_bearer_jwt_is_counted_as_a_jwt() -> None:
+    # Both detectors match the token; the jwt detector is listed first, so it wins.
+    redacted = redact(f"Authorization: Bearer {example('jwt')}")
+
+    assert redacted == Redacted("Authorization: Bearer [REDACTED:jwt]", {"jwt": 1})
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password: <your-password>",
+        "password: ${DB_PASSWORD}",
+        "password: $DB_PASSWORD",
+        "password: {{ .Values.db.password }}",
+        "client_secret = <client-secret>",
+        "Authorization: Bearer $TOKEN",
+        "Authorization: Bearer <token>",
+        "secretName: database-credentials",
+        "docker login --password-stdin",
+        "password:\n  secretKeyRef:\n    name: db",
+        "The password: short",
+    ],
+)
+def test_placeholders_and_names_of_secrets_are_kept(line: str) -> None:
+    assert redact(line) == Redacted(line, {})
 
 
 def test_a_private_key_block_is_redacted_whole() -> None:
@@ -129,7 +225,10 @@ def test_text_around_a_match_is_kept_exactly() -> None:
 
 
 def test_redacting_again_changes_nothing() -> None:
-    once = redact("jane.doe@acme.io, 4111 1111 1111 1111, 123-45-6789").text
+    once = redact(
+        f"jane.doe@acme.io, 4111 1111 1111 1111, 123-45-6789, {example('password')},"
+        f" {example('bearer')}"
+    ).text
 
     assert redact(once) == Redacted(once, {})
 
@@ -232,6 +331,29 @@ def test_a_match_the_validator_refuses_is_kept(tmp_path: Path) -> None:
     )
 
 
+def test_a_refused_match_is_tried_shorter_longest_first(tmp_path: Path) -> None:
+    redactor = loaded(
+        tmp_path,
+        detector(
+            "card",
+            r"\d{4}(?: \d{2,4}){3,5}",
+            ["4111 1111 1111 1111"],
+            ["4111 1111 1111 1112"],
+            validator="card",
+        ),
+    )
+
+    assert redactor.redact("4111 1111 1111 1111 12 34").text == "[REDACTED:card] 12 34"
+
+
+def test_only_the_value_group_is_replaced(tmp_path: Path) -> None:
+    redactor = loaded(tmp_path, detector("key", r"key=(?P<value>\w{3,})", ["key=abc"], ["key=ab"]))
+
+    assert redactor.redact("set key=abcdef now") == Redacted(
+        "set key=[REDACTED:key] now", {"key": 1}
+    )
+
+
 def test_the_version_comes_from_the_file(tmp_path: Path) -> None:
     assert loaded(tmp_path, detector("a", "abc", ["abc"])).version == "7"
 
@@ -255,6 +377,8 @@ def test_the_version_comes_from_the_file(tmp_path: Path) -> None:
         ([{**detector("a", "abc", ["abc"]), "kind": "other"}], "kind"),
         ([{**detector("a", "abc", ["abc"]), "replacement": "Not Ok"}], "replacement"),
         ([], "detectors"),
+        ([detector("a", "(?P<secret>abc)", ["abc"])], "value"),
+        ([detector("a", r"key=(?P<value>\w+)", ["xkey=abc"])], "xkey=abc"),
     ],
     ids=[
         "unknown-validator",
@@ -270,6 +394,8 @@ def test_the_version_comes_from_the_file(tmp_path: Path) -> None:
         "unknown-kind",
         "bad-replacement",
         "no-detectors",
+        "group-not-named-value",
+        "grouped-example-partly",
     ],
 )
 def test_a_detectors_file_that_cannot_be_trusted_is_refused(

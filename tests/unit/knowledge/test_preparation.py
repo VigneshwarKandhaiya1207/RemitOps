@@ -60,7 +60,7 @@ def test_the_preparer_carries_both_keys() -> None:
     prepared_by = Preparer(REDACTOR, ChunkLimits(merge_below_tokens=0))
 
     assert prepared_by.chunking == "chunker=1;target=500;overlap=0.15;merge=0;tokens=estimate"
-    assert prepared_by.redaction == "1"
+    assert prepared_by.redaction == REDACTOR.version
 
 
 def test_the_preparer_is_built_from_the_settings() -> None:

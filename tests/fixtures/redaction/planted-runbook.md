@@ -40,3 +40,23 @@ Then restart the gateway at commit 1f2ee10414166b51c494e4a6fb90a74056c2b455, ima
 sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f, at
 2026-12-24T09:15:14Z. The AWS key AKIAIOSFODNN7EXAMPLE and the token
 ghp_exampleExampleExampleExampleExample1 in the old runbook were revoked; delete them anyway.
+
+## Notes from the incident channel
+
+The scanner was blocked 93.184.216.34. Billing retried card 5555 5555 5555 4444 12/27, and
+the customer asked for a call on +44 20 7946 0958 24 hours later.
+
+The old deploy script held these, all revoked:
+
+```shell
+export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+curl -H "Authorization: Bearer s3cr3tOpaqueTokenValue0123456789abcd" https://api.example.com
+export OPENAI_API_KEY=sk-proj-exampleExampleExampleExample0123
+```
+
+```yaml
+database:
+  password: Sup3rS3cretValue!
+  replica_password: ${REPLICA_PASSWORD}
+  admin_password: <set-in-vault>
+```

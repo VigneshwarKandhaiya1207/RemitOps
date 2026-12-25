@@ -11,6 +11,7 @@ import pytest
 from celery import Celery
 from structlog.testing import capture_logs
 
+from remitops.core.logging import redact_secrets
 from remitops.core.settings import WorkerSettings
 from remitops.knowledge.ingest import Summary
 from remitops.workers import tasks
@@ -70,9 +71,28 @@ def test_the_task_ingests_the_source_it_names_and_logs_the_counts(
         "skipped": {},
         "rechunked": 0,
         "chunks": {"added": 0, "kept": 0, "removed": 0},
-        "redacted": {},
+        "redacted": [],
         "log_level": "info",
     } in logs
+
+
+def test_redaction_counts_survive_the_log_masking(
+    app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Kinds named like secrets ("password", "github_token") would be masked as keys; as values
+    # in [kind, count] pairs they are not, and a count is never a secret.
+    async def run(source_name: str) -> Summary:
+        counts = {"email": 3, "github_token": 2, "password": 1}
+        return Summary(source_name, COMMIT, 0, 0, 0, 0, redacted=counts)
+
+    monkeypatch.setattr(tasks, "run", run)
+
+    with capture_logs() as logs:
+        app.tasks[INGEST_SOURCE].apply(args=["openshift-runbooks"], throw=True)
+
+    ingested = next(log for log in logs if log["event"] == "source_ingested")
+    masked = redact_secrets(None, "info", dict(ingested))
+    assert masked["redacted"] == [["email", 3], ["github_token", 2], ["password", 1]]
 
 
 # --- The command that queues runs --------------------------------------------------------------
