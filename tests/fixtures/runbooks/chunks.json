@@ -1,5 +1,5 @@
 {
-  "version": "1",
+  "version": "2",
   "documents": {
     "alert-runbook.md": [
       {
@@ -33,6 +33,31 @@
           "Mitigation"
         ],
         "content": "| Cause | Action |\n| --- | --- |\n| Pending kubelet certificate | Approve it with `oc adm certificate approve` |\n| Powered-off machine | Start it from the provider's console |\n| Failed rollout | Pause the machine config pool and roll back |\n| Zone outage | Wait for the provider; do not drain the zone |"
+      }
+    ],
+    "hugo-page.md": [
+      {
+        "ordinal": 0,
+        "heading_path": [
+          "Debug a Pending Pod"
+        ],
+        "content": "<!-- overview -->\n\nA Pod stays `Pending` when the\nscheduler cannot place it on a node.\n\nFeature state: Kubernetes v1.11 [stable]"
+      },
+      {
+        "ordinal": 1,
+        "heading_path": [
+          "Debug a Pending Pod",
+          "Find out why"
+        ],
+        "content": "Note:\nEvents are kept for one hour by default.\n\nDescribe the Pod and read its events:\n\nkubectl:\n\n```shell\nkubectl describe pod my-pod\n```\n\nJSON:\n\n```shell\nkubectl get events --field-selector involvedObject.name=my-pod -o json\n```\n\nRead [Assign Pods to Nodes](./assign-pods-nodes.md) for the scheduling rules,\nand use this manifest as a starting point:\n\nExample file: pods/pod-nginx.yaml\n\nTo write about a note in a page, use `{{< note >}}`."
+      },
+      {
+        "ordinal": 2,
+        "heading_path": [
+          "Debug a Pending Pod",
+          "What's next"
+        ],
+        "content": "Read about the kubelet next."
       }
     ],
     "no-headings.md": [
@@ -81,7 +106,7 @@
         "heading_path": [
           "Debug Running Pods"
         ],
-        "content": "<!-- overview -->\n\nThis page explains how to debug Pods that are running, or crashing, on a node.\n\n{{< note >}}\nSome of these steps need a recent version of the command-line tool.\n{{< /note >}}"
+        "content": "<!-- overview -->\n\nThis page explains how to debug Pods that are running, or crashing, on a node.\n\nNote:\nSome of these steps need a recent version of the command-line tool."
       },
       {
         "ordinal": 1,
