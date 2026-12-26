@@ -55,7 +55,7 @@ def test_limits_that_cannot_work_are_refused(changes: dict[str, float]) -> None:
 
 
 def test_the_version_is_recorded_as_a_string() -> None:
-    assert CHUNKER_VERSION == "1"
+    assert CHUNKER_VERSION == "2"
 
 
 def test_the_embedded_text_is_the_heading_path_then_the_content() -> None:
@@ -340,6 +340,23 @@ def test_every_line_of_a_chunk_is_text_from_the_document() -> None:
 
     for chunk in chunk_document("r.md", doc, limits=limits, count=len):
         assert all(line in doc for line in chunk.content.splitlines())
+
+
+def test_hugo_shortcodes_are_rendered_before_the_document_is_cut() -> None:
+    # The heading is found in the rendered text, so the path says what a reader sees.
+    doc = (
+        '# Debug Pods\n\n## {{% heading "prerequisites" %}}\n\n'
+        'You need a {{< glossary_tooltip text="cluster" term_id="cluster" >}}.\n\n'
+        "{{< note >}}\nUse kubectl 1.30 or later.\n{{< /note >}}\n"
+    )
+
+    assert chunk_document("debug.md", doc, limits=NO_MERGE, count=len) == (
+        Chunk(
+            0,
+            ("Debug Pods", "Before you begin"),
+            "You need a cluster.\n\nNote:\nUse kubectl 1.30 or later.",
+        ),
+    )
 
 
 def test_ordinals_count_from_zero_in_document_order() -> None:

@@ -13,10 +13,11 @@ section still says where it came from.
   word too big is kept whole, over the limit, rather than cut.
 - Pieces of one section overlap by whole sentences of prose. Nothing overlaps across a heading.
 
-Every piece is cut from the document, never rewritten: each line of a chunk is text from the
-document, so a citation can quote it. Only the fences of a split code block, and a split
-table's header, are repeated. Blank lines and link reference definitions between blocks are
-not kept.
+Hugo shortcodes are rendered first (hugo.py, ADR-0007 rule 8), so headings and text read as
+the site shows them. Every piece is then cut from that text, never rewritten: each line of a
+chunk is text from the rendered document, so a citation can quote it. Only the fences of a
+split code block, and a split table's header, are repeated. Blank lines and link reference
+definitions between blocks are not kept.
 
 The output depends only on the text, the limits and the token counter. Any change to it must
 raise CHUNKER_VERSION, so that stored chunks made the old way are made again.
@@ -30,8 +31,9 @@ from dataclasses import dataclass, field
 from markdown_it import MarkdownIt
 
 from remitops.knowledge.github import body_of, title_of
+from remitops.knowledge.hugo import render
 
-CHUNKER_VERSION = "1"
+CHUNKER_VERSION = "2"
 SEPARATOR = " \u203a "  # a single right-pointing angle quotation mark
 
 TokenCounter = Callable[[str], int]
@@ -96,7 +98,7 @@ def chunk_document(
 ) -> tuple[Chunk, ...]:
     """Cut a Markdown document into chunks, in document order."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")  # as the parser reads lines
-    body = body_of(text)
+    body = render(body_of(text))
     sections = [s for s in _sections(body, title_of(path, text)) if s.blocks]
     packer = _Packer(body, limits, count)
 

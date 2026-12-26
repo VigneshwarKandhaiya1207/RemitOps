@@ -14,7 +14,7 @@ import pytest
 
 from remitops.core.settings import KnowledgeSettings
 from remitops.harness.redaction import RedactionError, load_redactor
-from remitops.knowledge.chunking import ChunkLimits
+from remitops.knowledge.chunking import CHUNKER_VERSION, ChunkLimits
 from remitops.knowledge.github import FetchedFile
 from remitops.knowledge.preparation import (
     PreparedChunk,
@@ -41,7 +41,7 @@ def fetched(text: str, path: str = "runbooks/page.md", content_hash: str = "0" *
 
 def test_the_chunking_key_names_the_version_the_limits_and_the_token_counter() -> None:
     assert chunking_key(ChunkLimits()) == (
-        "chunker=1;target=500;overlap=0.15;merge=100;tokens=estimate"
+        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=100;tokens=estimate"
     )
 
 
@@ -59,14 +59,18 @@ def test_any_change_to_the_limits_changes_the_key() -> None:
 def test_the_preparer_carries_both_keys() -> None:
     prepared_by = Preparer(REDACTOR, ChunkLimits(merge_below_tokens=0))
 
-    assert prepared_by.chunking == "chunker=1;target=500;overlap=0.15;merge=0;tokens=estimate"
+    assert prepared_by.chunking == (
+        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=0;tokens=estimate"
+    )
     assert prepared_by.redaction == REDACTOR.version
 
 
 def test_the_preparer_is_built_from_the_settings() -> None:
     built = preparer(KnowledgeSettings(chunk_target_tokens=300), DETECTORS)
 
-    assert built.chunking == "chunker=1;target=300;overlap=0.15;merge=100;tokens=estimate"
+    assert built.chunking == (
+        f"chunker={CHUNKER_VERSION};target=300;overlap=0.15;merge=100;tokens=estimate"
+    )
     assert built.redaction == REDACTOR.version
 
 

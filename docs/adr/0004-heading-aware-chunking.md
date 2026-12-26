@@ -1,6 +1,7 @@
 # ADR-0004: Runbooks are chunked at their headings, within a size limit, and every chunk carries its heading path
 
 - **Status:** Accepted
+- **Amended by:** ADR-0007 (rules 4 and 5: where a code block may be cut, and what a chunk quotes)
 - **Date:** 2026-12-24
 
 ## Context
