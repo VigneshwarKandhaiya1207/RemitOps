@@ -12,14 +12,16 @@ section still says where it came from.
   repeated header, and as a last resort between words. A single word too big is kept whole,
   over the limit, rather than cut.
 - Code is cut only when it is larger than the ceiling (code_max_tokens): up to it, a code block
-  makes a chunk of its own, longer than the target if it must. Over it, it is cut at blank lines
-  then lines, each part fenced again.
+  makes a chunk of its own, longer than the target if it must. Over it, it is cut where its own
+  structure allows (cuts.py): YAML between documents and keys, the keys above a piece repeated;
+  shell between commands; never inside a line. Each part is fenced again.
 - A paragraph ending in a colon stays with the code, table or list after it, and a command with
   its output ("Example output:" and the block after it). A block is never cut to keep them
   together: if it fits on its own, the lead-in is let go instead.
 - A step too big for a chunk is split at its own children: paragraphs, code, sub-steps. Each
-  later piece starts with the first line of every step around it, outermost left out first when
-  they would take more than a quarter of the target.
+  later piece starts with the first sentence of every step around it, as written; when they would
+  take more than a quarter of the target, a sentence gives way to its first line, outermost
+  first, then the outermost step is left out.
 - Pieces of one section overlap by whole sentences of prose. Nothing overlaps across a heading.
 
 Besides chunks, a document gives its sections (the text under each heading, as written) and its
@@ -46,10 +48,11 @@ from typing import Protocol
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from remitops.knowledge.cuts import cuts, language
 from remitops.knowledge.github import body_of, title_of
 from remitops.knowledge.hugo import render
 
-CHUNKER_VERSION = "3"
+CHUNKER_VERSION = "4"
 SEPARATOR = " \u203a "  # a single right-pointing angle quotation mark
 
 TokenCounter = Callable[[str], int]
@@ -57,6 +60,8 @@ TokenCounter = Callable[[str], int]
 # CommonMark, with tables. Only the block structure and its line numbers are used.
 _MARKDOWN = MarkdownIt("commonmark").enable("table")
 _SENTENCE_END = re.compile(r"[.!?](?=\s)")
+_SENTENCE_ENDS_IN = re.compile(r"[.!?](\s|$)")
+_LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _WORD = re.compile(r"\S+")
 _NEWLINE = re.compile("\n")
 
@@ -119,7 +124,7 @@ class CodeUnit:
     ordinal: int
     heading_path: tuple[str, ...]
     section: int  # the ordinal of its section
-    steps: tuple[str, ...]  # the first line of each step around it, outermost first
+    steps: tuple[str, ...]  # the first sentence of each step around it, outermost first
     lead_in: str  # the paragraph ending in a colon before it, or ""
     code: str  # the block, fences included, as written
     output: str  # "Example output:" and the block after it, or ""
@@ -381,6 +386,19 @@ def _first_line(body: str, block: _Block) -> str:
     return body[block.start : block.end if newline == -1 else newline].rstrip()
 
 
+def _first_sentence(body: str, step: _Block) -> str:
+    """A step's lines, as written, up to the one where its first sentence ends (or a colon)."""
+    first = step.children[0] if step.children else None
+    if first is None or first.kind != "paragraph" or first.start != step.start:
+        return _first_line(body, step)
+    lines = [line.rstrip() for line in body[first.start : first.end].split("\n")]
+    for number, line in enumerate(lines):
+        text = _LIST_MARKER.sub("", line, count=1) if number == 0 else line
+        if _SENTENCE_ENDS_IN.search(text) or text.endswith(":"):
+            return "\n".join(lines[: number + 1])
+    return "\n".join(lines)
+
+
 def _is_lead_in(body: str, block: _Block) -> bool:
     return block.kind == "paragraph" and body[block.start : block.end].rstrip().endswith(":")
 
@@ -433,7 +451,7 @@ class _FoundCode:
         """Its steps, lead-in, code and output, as written."""
         start = self.lead_in.start if self.lead_in else self.code.start
         steps = tuple(
-            _first_line(body, step) for step in _steps_around(self.code) if step.start != start
+            _first_sentence(body, step) for step in _steps_around(self.code) if step.start != start
         )
         lead_in = body[self.lead_in.start : self.lead_in.end] if self.lead_in else ""
         output = body[self.output[0].start : self.output[1].end] if self.output else ""
@@ -470,6 +488,7 @@ class _Unit:
     start: int
     end: int
     block: _Block
+    heads: tuple[tuple[int, int], ...] = ()  # code: lines above the range to repeat before it
 
 
 def _whole(block: _Block) -> _Unit:
@@ -554,21 +573,6 @@ def _lines(body: str, start: int, end: int) -> list[tuple[int, int]]:
     ]
 
 
-def _paragraphs(body: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Runs of lines between blank lines."""
-    groups: list[tuple[int, int]] = []
-    current: tuple[int, int] | None = None
-    for a, b in _line_ranges(body, start, end):
-        if body[a:b].strip():
-            current = (current[0] if current else a, a + len(body[a:b].rstrip()))
-        elif current:
-            groups.append(current)
-            current = None
-    if current:
-        groups.append(current)
-    return groups
-
-
 def _sentences(body: str, start: int, end: int) -> list[tuple[int, int]]:
     pieces: list[tuple[int, int]] = []
     position = start
@@ -586,10 +590,7 @@ def _words(body: str, start: int, end: int) -> list[tuple[int, int]]:
     return [(m.start(), m.end()) for m in _WORD.finditer(body, start, end)]
 
 
-_SPLITTERS: dict[str, tuple[_Splitter, ...]] = {
-    "code": (_paragraphs, _lines, _words),
-    "table": (_lines, _words),
-}
+_SPLITTERS: dict[str, tuple[_Splitter, ...]] = {"table": (_lines, _words)}  # code: cuts.py
 _PROSE_SPLITTERS: tuple[_Splitter, ...] = (_sentences, _words)
 
 
@@ -671,6 +672,9 @@ class _Packer:
                 return _atoms(self.body, [_whole(child) for child in block.children])
             if block.inner:
                 start, end = block.inner
+        if block.kind == "code":  # where its structure allows; never inside a line
+            found = cuts(self.body, language(block.opener), start, end, unit.heads)
+            return [(_Unit(a, b, block, heads),) for a, b, heads in found]
         for splitter in _SPLITTERS.get(block.kind, _PROSE_SPLITTERS):
             ranges = splitter(self.body, start, end)
             if len(ranges) > 1:
@@ -691,18 +695,20 @@ class _Packer:
 
     def render(self, units: list[_Unit]) -> str:
         runs: list[tuple[_Block, int, int]] = []
+        heads: list[tuple[tuple[int, int], ...]] = []  # each run's first unit's
         for unit in units:
             if runs and runs[-1][0] is unit.block:
                 runs[-1] = (unit.block, runs[-1][1], unit.end)
             else:
                 runs.append((unit.block, unit.start, unit.end))
+                heads.append(unit.heads)
         parts: list[str] = []
         for index, (block, start, end) in enumerate(runs):
             if index:
                 parts.append(self._separator(runs[index - 1], runs[index]))
             if step_lines := self._step_lines(runs[:index], block, start):
                 parts.append(step_lines + "\n\n")
-            parts.append(self._run_text(block, start, end))
+            parts.append(self._run_text(block, start, end, heads[index]))
         return "".join(parts)
 
     def _separator(self, before: tuple[_Block, int, int], after: tuple[_Block, int, int]) -> str:
@@ -716,23 +722,45 @@ class _Packer:
 
     def _step_lines(self, before: list[tuple[_Block, int, int]], block: _Block, start: int) -> str:
         """The first lines of the steps around a run that the piece does not show yet."""
-        lines = [
-            _first_line(self.body, step)
+        steps = [
+            step
             for step in _steps_around(block)
             if start != step.start
             and not any(step.start <= a and b <= step.end for _, a, b in before)
         ]
+        choices = [(_first_sentence(self.body, s), _first_line(self.body, s)) for s in steps]
+        lines = [sentence for sentence, _ in choices]
         while lines and self.count("\n".join(lines)) > self.step_lines_tokens:
-            lines.pop(0)  # the outermost step is the least specific
+            # A sentence gives way to its first line, outermost first; then the outermost step,
+            # the least specific, is left out.
+            shorter = next(
+                (i for i, (sentence, line) in enumerate(choices) if lines[i] == sentence != line),
+                None,
+            )
+            if shorter is None:
+                choices.pop(0)
+                lines.pop(0)
+            else:
+                lines[shorter] = choices[shorter][1]
         return "\n".join(lines)
 
-    def _run_text(self, block: _Block, start: int, end: int) -> str:
+    def _within_budget(self, lines: list[str]) -> list[str]:
+        """Repeated lines, the outermost left out first while they take too much."""
+        while lines and self.count("\n".join(lines)) > self.step_lines_tokens:
+            lines = lines[1:]
+        return lines
+
+    def _run_text(
+        self, block: _Block, start: int, end: int, heads: tuple[tuple[int, int], ...]
+    ) -> str:
         text = self.body[start:end]
         if (start, end) == (block.start, block.end) or not block.opener:
             return text
         if block.kind == "table":
             return f"{block.opener}\n{text}"
-        return f"{block.opener}\n{text}" + (f"\n{block.closer}" if block.closer else "")
+        above = self._within_budget([self.body[a:b] for a, b in heads])
+        lines = "".join(f"{line}\n" for line in above)
+        return f"{block.opener}\n{lines}{text}" + (f"\n{block.closer}" if block.closer else "")
 
 
 def _embedded(path: tuple[str, ...], content: str) -> str:

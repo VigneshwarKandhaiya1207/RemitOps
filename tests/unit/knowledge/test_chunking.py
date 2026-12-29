@@ -65,7 +65,7 @@ def test_limits_that_cannot_work_are_refused(changes: dict[str, float]) -> None:
 
 
 def test_the_version_is_recorded_as_a_string() -> None:
-    assert CHUNKER_VERSION == "3"
+    assert CHUNKER_VERSION == "4"
 
 
 def test_the_embedded_text_is_the_heading_path_then_the_content() -> None:
