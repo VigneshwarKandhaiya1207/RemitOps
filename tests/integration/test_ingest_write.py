@@ -27,6 +27,8 @@ import psycopg
 import pytest
 import sqlalchemy
 from psycopg.rows import TupleRow
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remitops.core.db_bootstrap import INGEST_ROLE, MIGRATOR_ROLE, BootstrapSettings
@@ -37,6 +39,7 @@ from remitops.knowledge.ingest import IngestError, Summary, ingest, lock_key
 from remitops.knowledge.preparation import Prepared, Preparer
 from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.sources import Source
+from remitops.workers.ingest import can_connect
 from tests.integration.conftest import INGEST_PASSWORD, MIGRATOR_PASSWORD, url_for
 from tests.unit.knowledge.fake_github import RAW, FakeGitHub
 
@@ -739,3 +742,125 @@ def test_a_chunks_place_is_checked_at_commit_only_when_asked(admin: Conn, migrat
     ).fetchone()
 
     assert row == (True, False)
+
+
+# --- Database outages: tried again later; anything else fails at once (S2-6j) -------------------
+
+WRONG_PASSWORD = "not-the-password"  # gitleaks:allow
+
+
+def ingest_url(settings: BootstrapSettings, password: str = INGEST_PASSWORD, port: int = 0) -> str:
+    """The ingest role's URL, with another password or port (0: the real one)."""
+    url = make_url(url_for(settings, INGEST_ROLE, password))
+    return (url.set(port=port) if port else url).render_as_string(hide_password=False)
+
+
+async def run_at(url: str, fake: FakeGitHub) -> Summary:
+    engine = create_async_engine(
+        url, poolclass=sqlalchemy.NullPool, connect_args={"connect_timeout": 5}
+    )
+    try:
+        return await run(engine, fake)
+    finally:
+        await engine.dispose()
+
+
+async def test_a_database_that_does_not_answer_is_tried_again_later(
+    admin: Conn, registered: BootstrapSettings
+) -> None:
+    with pytest.raises(IngestError) as failed:
+        await run_at(ingest_url(registered, port=1), github())  # nothing listens on port 1
+
+    assert failed.value.temporary is True
+    assert isinstance(failed.value.__cause__, DBAPIError)  # the original, for the traceback
+    assert documents(admin) == {}
+
+
+async def test_a_wrong_password_is_tried_again_too_as_no_sqlstate_tells_it_apart(
+    admin: Conn, registered: BootstrapSettings
+) -> None:
+    # psycopg gives a failed connection no SQLSTATE, whatever the reason. The retries are
+    # bounded, and the command that queues runs checks the login first (below).
+    with pytest.raises(IngestError) as failed:
+        await run_at(ingest_url(registered, WRONG_PASSWORD), github())
+
+    assert failed.value.temporary is True
+    assert WRONG_PASSWORD not in str(failed.value)
+    assert "password" not in str(failed.value).lower()  # not even the server's words
+
+
+async def test_a_connection_ended_mid_run_is_tried_again_and_the_retry_writes_once(
+    admin: Conn, engine: AsyncEngine, registered: BootstrapSettings
+) -> None:
+    with psycopg.connect(registered.conninfo()) as holder:  # keeps the run waiting on its lock
+        holder.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key(SOURCE),))
+        running = asyncio.create_task(run(engine, github()))
+        waiting = None
+        for _ in range(200):
+            await asyncio.sleep(0.05)
+            waiting = admin.execute(
+                "SELECT pid FROM pg_stat_activity WHERE usename = %s AND wait_event = 'advisory'",
+                (INGEST_ROLE,),
+            ).fetchone()
+            if waiting:
+                break
+        assert waiting is not None, "the run never waited for its lock"
+        admin.execute("SELECT pg_terminate_backend(%s)", (waiting[0],))  # 57P01, as a restart
+
+        with pytest.raises(IngestError) as failed:
+            await running
+
+    assert failed.value.temporary is True
+    assert "57P01" in str(failed.value)
+    assert documents(admin) == {}  # the transaction was rolled back whole
+
+    retried = await run(engine, github())
+
+    assert counts(retried) == (1, 0, 0, 0)
+    assert [event for event, _, _ in audit(admin)] == ["knowledge.ingested"]
+
+
+async def test_a_refused_privilege_fails_at_once(admin: Conn, engine: AsyncEngine) -> None:
+    # A broken deployment: trying again changes nothing.
+    admin.execute(f"REVOKE INSERT ON remitops.sections FROM {INGEST_ROLE}")
+
+    with pytest.raises(IngestError) as failed:
+        await run(engine, github())
+
+    assert failed.value.temporary is False
+    assert "42501" in str(failed.value)
+    assert documents(admin) == {}
+    assert audit(admin) == []
+
+
+async def test_a_refusal_that_cannot_be_recorded_is_tried_again(
+    admin: Conn, registered: BootstrapSettings
+) -> None:
+    # The fetcher refuses the source for good, but the database is down: the refusal must still
+    # be recorded, so the run is tried again rather than failed without a trace.
+    with pytest.raises(IngestError) as failed:
+        no_markdown = github({"runbooks/notes.txt": b"no Markdown\n"})
+        await run_at(ingest_url(registered, port=1), no_markdown)
+
+    assert failed.value.temporary is True
+    assert isinstance(failed.value.__cause__, DBAPIError)
+    # The database's error was raised while recording the refusal, so the refusal is still in
+    # the chain, below the errors SQLAlchemy and psycopg add.
+    chain: list[BaseException] = []
+    link: BaseException | None = failed.value
+    while link is not None:
+        chain.append(link)
+        link = link.__cause__ or link.__context__
+    assert any(isinstance(error, FetchError) for error in chain), chain
+    assert audit(admin) == []
+
+
+@pytest.mark.parametrize(
+    ("password", "port", "expected"),
+    [(INGEST_PASSWORD, 0, True), (WRONG_PASSWORD, 0, False), (INGEST_PASSWORD, 1, False)],
+    ids=["logs-in", "wrong-password", "no-database"],
+)
+def test_the_queue_command_checks_the_ingest_login_first(
+    registered: BootstrapSettings, password: str, port: int, expected: bool
+) -> None:
+    assert can_connect(ingest_url(registered, password, port)) is expected

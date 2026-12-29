@@ -138,6 +138,9 @@ DIRECT = {
     # As remitops_ingest, which reads every row through its own rules: a run's documents and its
     # audit entry, and an audit entry alone when the fetcher refuses a source.
     "knowledge/ingest.py": 2,
+    # The command that queues runs logs in once as remitops_ingest and runs SELECT 1, reading no
+    # table, so a wrong password stops it before any run is queued (S2-6j).
+    "workers/ingest.py": 1,
 }
 
 

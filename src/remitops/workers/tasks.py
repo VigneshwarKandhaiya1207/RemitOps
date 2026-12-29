@@ -3,9 +3,10 @@
 knowledge.ingest_source ingests one declared source. It runs on the bulk queue, whose worker
 alone holds the ingest role's credentials, and carries only the source's name: the source itself
 is read from the sources file in the image. Being a RemitOpsTask, it is delivered at most
-MAX_DELIVERIES times, and a temporary error (a timeout, a rate limit, a busy source) is retried
-later with backoff; any other error fails it at once. A detectors file that cannot be trusted
-(guardrails/redaction.yaml) is such an error: nothing is ingested unredacted.
+MAX_DELIVERIES times, and a temporary error (a timeout, a rate limit, a busy source, a database
+outage by its SQLSTATE) is retried later with backoff; any other error fails it at once. A
+detectors file that cannot be trusted (guardrails/redaction.yaml) is such an error: nothing is
+ingested unredacted.
 """
 
 import asyncio

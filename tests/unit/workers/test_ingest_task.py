@@ -16,7 +16,7 @@ from remitops.core.settings import WorkerSettings
 from remitops.knowledge.ingest import Summary
 from remitops.workers import tasks
 from remitops.workers.app import RemitOpsTask, create_celery
-from remitops.workers.ingest import chosen, queue
+from remitops.workers.ingest import chosen, queue, queue_checked
 from remitops.workers.tasks import INGEST_SOURCE, register
 from tests.unit.workers.test_task_limits import BROKER, Counter
 
@@ -140,3 +140,32 @@ def test_each_run_is_queued_on_bulk_with_the_name_only() -> None:
         (INGEST_SOURCE, (), {"args": ["kubernetes-debugging"], "queue": "bulk"}),
         (INGEST_SOURCE, (), {"args": ["openshift-runbooks"], "queue": "bulk"}),
     ]
+
+
+# --- The login check before queuing --------------------------------------------------------------
+
+
+def test_runs_are_queued_once_the_ingest_role_can_log_in() -> None:
+    sender = Sender()
+
+    with capture_logs() as logs:
+        queued = queue_checked(sender, ("openshift-runbooks",), can_connect=lambda: True)
+
+    assert queued is True
+    assert [kwargs for _, _, kwargs in sender.sent] == [
+        {"args": ["openshift-runbooks"], "queue": "bulk"}
+    ]
+    queued_event = {"event": "ingestion_queued", "sources": ("openshift-runbooks",)}
+    assert {**queued_event, "log_level": "info"} in logs
+
+
+def test_nothing_is_queued_when_the_ingest_role_cannot_log_in() -> None:
+    # A wrong password would otherwise be retried for a quarter of an hour by every run.
+    sender = Sender()
+
+    with capture_logs() as logs:
+        queued = queue_checked(sender, ("openshift-runbooks",), can_connect=lambda: False)
+
+    assert queued is False
+    assert sender.sent == []
+    assert logs == [{"event": "ingest_login_failed", "log_level": "error"}]  # nothing else said
