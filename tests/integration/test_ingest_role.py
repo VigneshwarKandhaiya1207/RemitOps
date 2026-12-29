@@ -8,8 +8,8 @@ classification must be its source's, and an access entry must name one of its so
 So even with these credentials, nobody can grant a runbook to an extra team.
 
 Nor can a written row be moved to where other readers would see it: the role may update only
-the columns ingestion writes (migration 0010), never a document's source, a chunk's document or
-an access entry.
+the columns ingestion writes (migrations 0010 and 0011), never a document's source, a chunk's,
+section's or code unit's document, their text, an access entry or a link.
 """
 
 from collections.abc import Iterator
@@ -57,15 +57,18 @@ PLATFORM_ONLY = Source.model_validate(
     }
 )
 
-# What ingestion updates, and nothing else (migration 0010).
+# What ingestion updates, and nothing else (migrations 0010 and 0011).
 UPDATABLE = [
     ("chunks", "ordinal"),
+    ("code_units", "ordinal"),
+    ("code_units", "section_id"),
     ("documents", "chunking"),
     ("documents", "content_hash"),
     ("documents", "redaction"),
     ("documents", "title"),
     ("documents", "updated_at"),
     ("documents", "version"),
+    ("sections", "ordinal"),
 ]
 
 
@@ -177,7 +180,9 @@ def test_ingestion_writes_a_runbook_and_sees_every_row(ingest: Conn) -> None:
     # The runbook is for the storefront team, and the ingest role says nobody is asking: it sees
     # the rows anyway, because it writes for every team.
     document = add_runbook(ingest)
-    assert {table: count(ingest, table) for table in WITH_CONTENT} == dict.fromkeys(WITH_CONTENT, 1)
+    add_code(ingest, document)
+    one_each = {**dict.fromkeys(WITH_CONTENT, 1), "sections": 2}  # add_code writes two sections
+    assert {table: count(ingest, table) for table in WITH_CONTENT} == one_each
 
     ingest.execute(
         "UPDATE remitops.documents SET title = 'Restart checkout', version = 2 WHERE id = %s",
@@ -246,6 +251,103 @@ def test_ingestion_may_update_what_a_run_writes(ingest: Conn) -> None:
     ingest.execute("UPDATE remitops.chunks SET ordinal = 1 WHERE document_id = %s", (document,))
 
     assert ingest.execute("SELECT version FROM remitops.documents").fetchone() == (2,)
+
+
+def add_code(conn: Conn, document: str) -> dict[str, object]:
+    """Two sections of the document, a code unit in the first, and the chunk's links to both."""
+    ids: dict[str, object] = {"document": document}
+    for ordinal in (0, 1):
+        row = conn.execute(
+            "INSERT INTO remitops.sections"
+            " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
+            " VALUES (%s, %s, ARRAY['Checkout'], 'Checkout', 'Restart the pods.', repeat('1', 64))"
+            " RETURNING id",
+            (document, ordinal),
+        ).fetchone()
+        assert row is not None
+        ids[f"section{ordinal}"] = row[0]
+    unit = conn.execute(
+        "INSERT INTO remitops.code_units (document_id, section_id, ordinal, code, content_hash)"
+        " VALUES (%s, %s, 0, '```sh\nkubectl get pods\n```', repeat('2', 64)) RETURNING id",
+        (document, ids["section0"]),
+    ).fetchone()
+    chunk = conn.execute(
+        "SELECT id FROM remitops.chunks WHERE document_id = %s", (document,)
+    ).fetchone()
+    assert unit is not None and chunk is not None
+    ids["unit"], ids["chunk"] = unit[0], chunk[0]
+    conn.execute(
+        "INSERT INTO remitops.chunk_sections (document_id, chunk_id, section_id)"
+        " VALUES (%s, %s, %s)",
+        (document, chunk[0], ids["section0"]),
+    )
+    conn.execute(
+        "INSERT INTO remitops.chunk_code_units (document_id, chunk_id, code_unit_id, part, parts)"
+        " VALUES (%s, %s, %s, 1, 1)",
+        (document, chunk[0], unit[0]),
+    )
+    return ids
+
+
+def test_ingestion_may_renumber_sections_and_code_and_move_code_to_another_section(
+    ingest: Conn,
+) -> None:
+    ids = add_code(ingest, add_runbook(ingest))
+
+    ingest.execute("UPDATE remitops.sections SET ordinal = ordinal + 2")
+    ingest.execute(
+        "UPDATE remitops.code_units SET ordinal = 1, section_id = %s", (ids["section1"],)
+    )
+    ingest.execute("DELETE FROM remitops.chunk_sections")
+    ingest.execute("DELETE FROM remitops.sections WHERE id = %s", (ids["section0"],))
+
+    assert ingest.execute("SELECT section_id FROM remitops.code_units").fetchall() == [
+        (ids["section1"],)
+    ]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE remitops.sections SET content = 'Something else'",
+        "UPDATE remitops.sections SET content_hash = repeat('9', 64)",
+        "UPDATE remitops.code_units SET code = '```sh\nrm -rf /\n```'",
+        "UPDATE remitops.code_units SET steps = ARRAY['1. Something else.']",
+        "UPDATE remitops.chunk_code_units SET part = 1",
+        "UPDATE remitops.chunk_sections SET section_id = section_id",
+    ],
+    ids=["section-text", "section-hash", "code", "steps", "link-part", "link-even-unchanged"],
+)
+def test_a_written_section_code_unit_or_link_is_never_rewritten(
+    ingest: Conn, statement: str
+) -> None:
+    # A change is a removal and an addition: the new row gets a new id, so nothing that cited the
+    # old one silently reads other text.
+    add_code(ingest, add_runbook(ingest))
+
+    with pytest.raises(InsufficientPrivilege):
+        ingest.execute(statement)
+
+
+@pytest.mark.parametrize("table", ["sections", "code_units"])
+def test_a_section_or_code_unit_cannot_be_moved_to_another_document(
+    ingest_two: Conn, table: str
+) -> None:
+    add_code(ingest_two, add_runbook(ingest_two))
+    other = ingest_two.execute(
+        "INSERT INTO remitops.documents"
+        " (source_id, path, title, classification, owner_team, content_hash)"
+        " SELECT id, 'runbooks/other.md', 'Other', 'internal', 'storefront', %s"
+        " FROM remitops.sources WHERE name = 'platform-runbooks' RETURNING id",
+        (HASH,),
+    ).fetchone()
+    assert other is not None
+
+    with pytest.raises(InsufficientPrivilege):
+        ingest_two.execute(
+            f"UPDATE remitops.{table} SET document_id = %s",  # noqa: S608
+            (other[0],),
+        )
 
 
 @pytest.fixture

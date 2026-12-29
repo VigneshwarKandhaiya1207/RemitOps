@@ -11,6 +11,7 @@ from tests.integration.conftest import (
     MIGRATOR_PASSWORD,
     SUPABASE_API_ROLES,
     migrate,
+    url_for,
 )
 
 pytestmark = pytest.mark.integration
@@ -37,7 +38,7 @@ def test_the_version_table_lives_in_the_remitops_schema(
     ).fetchall()
     assert schemas == [("remitops",)]
     version = admin.execute("SELECT version_num FROM remitops.alembic_version").fetchall()
-    assert version == [("0010",)]
+    assert version == [("0011",)]
 
 
 def test_the_app_can_use_new_tables_but_cannot_change_the_schema(
@@ -96,3 +97,30 @@ def test_migrations_refuse_to_run_as_any_other_role(
         "SELECT 1 FROM information_schema.tables WHERE table_name = 'alembic_version'"
     ).fetchall()
     assert tables == []
+
+
+def test_documents_written_before_sections_were_stored_are_prepared_again(
+    admin: Conn, bootstrap_settings: BootstrapSettings
+) -> None:
+    # 0011 adds sections and code units. A document chunked before it has none, so its chunking
+    # key is cleared: the next run prepares it again, keeps every chunk by hash and adds the rest.
+    for role in SUPABASE_API_ROLES:
+        admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+    bootstrap(bootstrap_settings)
+    url = url_for(bootstrap_settings, MIGRATOR_ROLE, MIGRATOR_PASSWORD)
+    migrate(url, "0010")
+    admin.execute(
+        "INSERT INTO remitops.sources (name, kind, url, owner_team, classification)"
+        " VALUES ('demo', 'internal', 'https://git.example.com/runbooks', 'platform', 'internal')"
+    )
+    admin.execute(
+        "INSERT INTO remitops.documents (source_id, path, title, classification, owner_team,"
+        " content_hash, chunking, redaction, version)"
+        " SELECT id, 'a.md', 'A', 'internal', 'platform', repeat('a', 64), 'chunker=4', '2', 3"
+        " FROM remitops.sources"
+    )
+
+    migrate(url, "head")
+
+    row = admin.execute("SELECT chunking, redaction, version FROM remitops.documents").fetchone()
+    assert row == (None, "2", 3)  # the runbook did not change: no new version
