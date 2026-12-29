@@ -41,7 +41,7 @@ def fetched(text: str, path: str = "runbooks/page.md", content_hash: str = "0" *
 
 def test_the_chunking_key_names_the_version_the_limits_and_the_token_counter() -> None:
     assert chunking_key(ChunkLimits()) == (
-        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=100;tokens=estimate"
+        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=100;code=1500;tokens=estimate"
     )
 
 
@@ -51,25 +51,28 @@ def test_any_change_to_the_limits_changes_the_key() -> None:
         chunking_key(ChunkLimits(target_tokens=300)),
         chunking_key(ChunkLimits(overlap=0.1)),
         chunking_key(ChunkLimits(merge_below_tokens=0)),
+        chunking_key(ChunkLimits(code_max_tokens=2000)),
         chunking_key(ChunkLimits(), tokens="another-tokenizer"),
     }
-    assert len(keys) == 5
+    assert len(keys) == 6
 
 
 def test_the_preparer_carries_both_keys() -> None:
     prepared_by = Preparer(REDACTOR, ChunkLimits(merge_below_tokens=0))
 
     assert prepared_by.chunking == (
-        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=0;tokens=estimate"
+        f"chunker={CHUNKER_VERSION};target=500;overlap=0.15;merge=0;code=1500;tokens=estimate"
     )
     assert prepared_by.redaction == REDACTOR.version
 
 
 def test_the_preparer_is_built_from_the_settings() -> None:
-    built = preparer(KnowledgeSettings(chunk_target_tokens=300), DETECTORS)
+    built = preparer(
+        KnowledgeSettings(chunk_target_tokens=300, chunk_code_max_tokens=900), DETECTORS
+    )
 
     assert built.chunking == (
-        f"chunker={CHUNKER_VERSION};target=300;overlap=0.15;merge=100;tokens=estimate"
+        f"chunker={CHUNKER_VERSION};target=300;overlap=0.15;merge=100;code=900;tokens=estimate"
     )
     assert built.redaction == REDACTOR.version
 

@@ -35,7 +35,9 @@ def test_the_estimate_is_one_token_per_three_bytes_rounded_up(text: str, tokens:
 
 
 def test_the_default_limits_are_the_adr_starting_values() -> None:
-    assert ChunkLimits() == ChunkLimits(target_tokens=500, overlap=0.15, merge_below_tokens=100)
+    assert ChunkLimits() == ChunkLimits(
+        target_tokens=500, overlap=0.15, merge_below_tokens=100, code_max_tokens=1500
+    )
 
 
 @pytest.mark.parametrize(
@@ -46,8 +48,16 @@ def test_the_default_limits_are_the_adr_starting_values() -> None:
         {"overlap": 0.5},
         {"merge_below_tokens": -1},
         {"merge_below_tokens": 500},
+        {"code_max_tokens": 499},
     ],
-    ids=["no-target", "negative-overlap", "half-overlap", "negative-merge", "merge-at-target"],
+    ids=[
+        "no-target",
+        "negative-overlap",
+        "half-overlap",
+        "negative-merge",
+        "merge-at-target",
+        "ceiling-below-target",
+    ],
 )
 def test_limits_that_cannot_work_are_refused(changes: dict[str, float]) -> None:
     with pytest.raises(ValueError):
@@ -55,7 +65,7 @@ def test_limits_that_cannot_work_are_refused(changes: dict[str, float]) -> None:
 
 
 def test_the_version_is_recorded_as_a_string() -> None:
-    assert CHUNKER_VERSION == "2"
+    assert CHUNKER_VERSION == "3"
 
 
 def test_the_embedded_text_is_the_heading_path_then_the_content() -> None:
@@ -262,9 +272,9 @@ def test_numbered_steps_are_never_split() -> None:
     )
 
 
-def test_a_code_block_over_the_limit_is_split_at_blank_lines_and_fenced_again() -> None:
+def test_a_code_block_over_the_ceiling_is_split_at_blank_lines_and_fenced_again() -> None:
     doc = "# R\n\n## Fix\n\n```sh\nstep one a\nstep one b\n\nstep two a\nstep two b\n```\n"
-    limits = ChunkLimits(target_tokens=50, merge_below_tokens=0)
+    limits = ChunkLimits(target_tokens=50, merge_below_tokens=0, code_max_tokens=50)
 
     assert contents(chunk_document("r.md", doc, limits=limits, count=len)) == [
         "```sh\nstep one a\nstep one b\n```",

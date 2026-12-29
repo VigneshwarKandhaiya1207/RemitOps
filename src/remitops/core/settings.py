@@ -88,7 +88,7 @@ class WorkerSettings(_Group):
 
 
 class KnowledgeSettings(_Group):
-    """How runbooks are cut into chunks (ADR-0004). Sizes are in tokens.
+    """How runbooks are cut into chunks (ADR-0004, ADR-0007). Sizes are in tokens.
 
     Every chunk records these values (with the chunker's version) as its document's chunking
     key, so changing one chunks every document again on the next run.
@@ -97,12 +97,17 @@ class KnowledgeSettings(_Group):
     chunk_target_tokens: int = Field(default=500, ge=1)
     chunk_overlap: float = Field(default=0.15, ge=0, lt=0.5)  # a share of the target
     chunk_merge_below_tokens: int = Field(default=100, ge=0)
+    chunk_code_max_tokens: int = Field(default=1500, ge=1)  # code is cut only above this
 
     @model_validator(mode="after")
-    def _merge_below_target(self) -> Self:
+    def _limits_fit_together(self) -> Self:
         if self.chunk_merge_below_tokens >= self.chunk_target_tokens:
             raise ValueError(
                 "knowledge.chunk_merge_below_tokens must be below knowledge.chunk_target_tokens"
+            )
+        if self.chunk_code_max_tokens < self.chunk_target_tokens:
+            raise ValueError(
+                "knowledge.chunk_code_max_tokens must be at least knowledge.chunk_target_tokens"
             )
         return self
 
