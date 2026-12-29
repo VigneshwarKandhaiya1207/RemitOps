@@ -19,11 +19,16 @@ and readers from the registry so that the code and the check agree.
    registry's readers, changed ones get a new version, documents whose file is gone are removed
    with their access entries and chunks, and the rest is not touched.
 5. A new or changed file, or one whose chunks were made with other keys (another chunker,
-   other limits, another redaction version), is redacted and chunked again (preparation.py).
-   Its chunks are matched to the stored ones by hash: a match keeps its row and is moved only if
-   its place changed, so a run that changes nothing writes no row (ADR-0005). A new key alone
-   does not give the document a new version: its runbook did not change.
-6. The audit entry, knowledge.ingested, holds counts only, and is saved with the documents.
+   other limits, another redaction version), is redacted and split again into sections, chunks
+   and code units (preparation.py). Each kind is matched to the stored rows by hash: a match
+   keeps its row and is moved only if its place changed, so a run that changes nothing writes no
+   row (ADR-0005). A new key alone does not give the document a new version: its runbook did
+   not change.
+6. The links from each chunk to the sections it covers and the code it holds are compared with
+   the stored ones, and only the difference is written (ADR-0007). The order keeps every link
+   whole: new sections and code units first, then chunks, then links, and only then are the old
+   sections and code units removed, once nothing names them.
+7. The audit entry, knowledge.ingested, holds counts only, and is saved with the documents.
 
 A source the fetcher refuses for good (a wrong licence, a hash that does not match) is recorded
 as knowledge.refused in a transaction of its own, then the error is raised again. An error that
@@ -31,6 +36,7 @@ may pass (a timeout, a rate limit) records nothing: the task tries again, and on
 attempt would only be noise.
 """
 
+import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -45,7 +51,15 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remitops.audit.log import append
 from remitops.knowledge.github import Fetched, FetchedFile, FetchError, Limits, fetch_source
-from remitops.knowledge.preparation import Prepared, Preparer, StoredChunk, reconcile, stale
+from remitops.knowledge.preparation import (
+    Links,
+    Prepared,
+    Preparer,
+    Stored,
+    reconcile,
+    stale,
+    wanted_links,
+)
 from remitops.knowledge.sources import Source, load_sources
 
 LOCK_TIMEOUT_MS = 60_000
@@ -57,6 +71,9 @@ class IngestError(Exception):
     def __init__(self, message: str, *, temporary: bool = False) -> None:
         super().__init__(message)
         self.temporary = temporary
+
+
+_NONE = {"added": 0, "kept": 0, "removed": 0}
 
 
 @dataclass(frozen=True)
@@ -79,8 +96,10 @@ class Summary:
     unchanged: int
     skipped: dict[str, int] = field(default_factory=dict)  # files the fetcher skipped, by reason
     rechunked: int = 0  # unchanged files chunked again, for another chunking or redaction key
-    # Chunks of the documents written; a removed document's chunks go with it, uncounted.
-    chunks: dict[str, int] = field(default_factory=lambda: {"added": 0, "kept": 0, "removed": 0})
+    # Rows of the documents written; a removed document's go with it, uncounted.
+    sections: dict[str, int] = field(default_factory=lambda: dict(_NONE))
+    chunks: dict[str, int] = field(default_factory=lambda: dict(_NONE))
+    code_units: dict[str, int] = field(default_factory=lambda: dict(_NONE))
     redacted: dict[str, int] = field(default_factory=dict)  # by kind, in the files processed
 
 
@@ -143,17 +162,72 @@ _RECHUNK = text(
     "UPDATE remitops.documents SET title = :title, chunking = :chunking, redaction = :redaction,"
     " updated_at = now() WHERE id = :id"
 )
+_SECTIONS = text(
+    "SELECT id, ordinal, content_hash FROM remitops.sections WHERE document_id = :document_id"
+)
 _CHUNKS = text(
     "SELECT id, ordinal, content_hash FROM remitops.chunks WHERE document_id = :document_id"
 )
-# Kept chunks may swap places; their uniqueness is then checked when the transaction commits.
-_DEFER = text("SET CONSTRAINTS remitops.chunks_document_ordinal DEFERRED")
-_DROP_CHUNK = text("DELETE FROM remitops.chunks WHERE id = :id")
-_MOVE_CHUNK = text("UPDATE remitops.chunks SET ordinal = :ordinal WHERE id = :id")
+_CODE_UNITS = text(
+    "SELECT id, ordinal, content_hash, section_id FROM remitops.code_units"
+    " WHERE document_id = :document_id"
+)
+_SECTION_LINKS = text(
+    "SELECT chunk_id, section_id FROM remitops.chunk_sections WHERE document_id = :document_id"
+)
+_CODE_LINKS = text(
+    "SELECT chunk_id, code_unit_id, part, parts FROM remitops.chunk_code_units"
+    " WHERE document_id = :document_id"
+)
+# Kept rows may swap places, and a new row may take the place of one removed at the end; their
+# uniqueness is then checked when the transaction commits.
+_DEFER = {
+    table: text(f"SET CONSTRAINTS remitops.{table}_document_ordinal DEFERRED")
+    for table in ("sections", "chunks", "code_units")
+}
+_MOVE = {
+    table: text(f"UPDATE remitops.{table} SET ordinal = :ordinal WHERE id = :id")  # noqa: S608
+    for table in ("sections", "chunks")
+}
+_DROP = {
+    table: text(f"DELETE FROM remitops.{table} WHERE id = :id")  # noqa: S608
+    for table in ("sections", "chunks", "code_units")
+}
+_ADD_SECTION = text(
+    "INSERT INTO remitops.sections"
+    " (id, document_id, ordinal, heading_path, heading_text, content, content_hash)"
+    " VALUES (:id, :document_id, :ordinal, :heading_path, :heading_text, :content,"
+    " :content_hash)"
+)
 _ADD_CHUNK = text(
     "INSERT INTO remitops.chunks"
-    " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
-    " VALUES (:document_id, :ordinal, :heading_path, :heading_text, :content, :content_hash)"
+    " (id, document_id, ordinal, heading_path, heading_text, content, content_hash)"
+    " VALUES (:id, :document_id, :ordinal, :heading_path, :heading_text, :content,"
+    " :content_hash)"
+)
+_ADD_CODE_UNIT = text(
+    "INSERT INTO remitops.code_units"
+    " (id, document_id, section_id, ordinal, steps, lead_in, code, output, content_hash)"
+    " VALUES (:id, :document_id, :section_id, :ordinal, :steps, :lead_in, :code, :output,"
+    " :content_hash)"
+)
+_PLACE_CODE_UNIT = text(
+    "UPDATE remitops.code_units SET ordinal = :ordinal, section_id = :section_id WHERE id = :id"
+)
+_LINK_SECTION = text(
+    "INSERT INTO remitops.chunk_sections (document_id, chunk_id, section_id)"
+    " VALUES (:document_id, :chunk_id, :section_id)"
+)
+_UNLINK_SECTION = text(
+    "DELETE FROM remitops.chunk_sections WHERE chunk_id = :chunk_id AND section_id = :section_id"
+)
+_LINK_CODE = text(
+    "INSERT INTO remitops.chunk_code_units (document_id, chunk_id, code_unit_id, part, parts)"
+    " VALUES (:document_id, :chunk_id, :code_unit_id, :part, :parts)"
+)
+_UNLINK_CODE = text(
+    "DELETE FROM remitops.chunk_code_units"
+    " WHERE chunk_id = :chunk_id AND code_unit_id = :code_unit_id"
 )
 # Removes the document's access entries too (ON DELETE CASCADE).
 _REMOVE = text("DELETE FROM remitops.documents WHERE source_id = :source_id AND path = :path")
@@ -221,11 +295,11 @@ async def write(
         {row.path: (row.chunking, row.redaction) for row in rows},
         preparer.keys,
     )
-    chunks = _ChunkWriter(connection)
+    rows_of = _DocumentWriter(connection)
     chunking, redaction = preparer.keys
 
     for file in plan.added:
-        prepared = chunks.prepare(preparer, file)
+        prepared = rows_of.prepare(preparer, file)
         document_id = (
             await connection.execute(
                 _ADD,
@@ -249,18 +323,18 @@ async def write(
                 for grantee_type, grantee in sorted(readers)
             ],
         )
-        await chunks.write(document_id, prepared, new=True)
+        await rows_of.write(document_id, prepared, new=True)
     for statement, files in ((_CHANGE, plan.changed), (_RECHUNK, rechunk)):
         for file in files:
-            prepared = chunks.prepare(preparer, file)
+            prepared = rows_of.prepare(preparer, file)
             document_id = document_ids[file.path]
             values = {"id": document_id, "title": prepared.title, "chunking": chunking}
             values["redaction"] = redaction
             if statement is _CHANGE:
                 values["content_hash"] = file.content_hash
             await connection.execute(statement, values)
-            await chunks.write(document_id, prepared, new=False)
-    for path in plan.removed:  # with its access entries and chunks (ON DELETE CASCADE)
+            await rows_of.write(document_id, prepared, new=False)
+    for path in plan.removed:  # with its access entries and all its rows (ON DELETE CASCADE)
         await connection.execute(_REMOVE, {"source_id": source_id, "path": path})
 
     summary = Summary(
@@ -272,8 +346,10 @@ async def write(
         unchanged=len(plan.unchanged) - len(rechunk),
         skipped=dict(fetched.skipped),
         rechunked=len(rechunk),
-        chunks=dict(chunks.counts),
-        redacted=dict(sorted(chunks.redacted.items())),
+        sections=dict(rows_of.counts["sections"]),
+        chunks=dict(rows_of.counts["chunks"]),
+        code_units=dict(rows_of.counts["code_units"]),
+        redacted=dict(sorted(rows_of.redacted.items())),
     )
     await append(
         connection,
@@ -287,20 +363,41 @@ async def write(
         unchanged=summary.unchanged,
         skipped=summary.skipped,
         rechunked=summary.rechunked,
+        sections=summary.sections,
         chunks=summary.chunks,
+        code_units=summary.code_units,
         redacted=summary.redacted,
     )
     return summary
 
 
-class _ChunkWriter:
-    """Writes a document's chunks, touching only the rows that change, and counts what it did."""
+@dataclass(frozen=True)
+class _StoredRows:
+    """What a document holds before the run: nothing, for a new one."""
+
+    sections: list[Stored] = field(default_factory=list)
+    chunks: list[Stored] = field(default_factory=list)
+    code_units: list[Stored] = field(default_factory=list)
+    unit_places: dict[uuid.UUID, tuple[int, uuid.UUID]] = field(default_factory=dict)
+    links: Links = field(default_factory=lambda: Links(frozenset(), frozenset()))
+
+
+def _ids(kept: Iterable[tuple[uuid.UUID, int]], added: Iterable[int]) -> dict[int, uuid.UUID]:
+    """Each row's ID by its new place: a kept row's stored one, a new row's chosen now."""
+    ids = {ordinal: row_id for row_id, ordinal in kept}
+    ids.update((ordinal, uuid.uuid4()) for ordinal in added)
+    return ids
+
+
+class _DocumentWriter:
+    """Writes a document's sections, chunks, code units and links, touching only the rows that
+    change, and counts what it did."""
 
     def __init__(self, connection: AsyncConnection) -> None:
         self.connection = connection
-        self.counts = {"added": 0, "kept": 0, "removed": 0}
+        self.counts = {kind: dict(_NONE) for kind in ("sections", "chunks", "code_units")}
         self.redacted: Counter[str] = Counter()
-        self.deferred = False
+        self.deferred: set[str] = set()
 
     def prepare(self, preparer: Preparer, file: FetchedFile) -> Prepared:
         prepared = preparer.prepare(file)
@@ -308,40 +405,165 @@ class _ChunkWriter:
         return prepared
 
     async def write(self, document_id: Any, prepared: Prepared, *, new: bool) -> None:
-        old: list[StoredChunk] = []
-        if not new:
-            result = await self.connection.execute(_CHUNKS, {"document_id": document_id})
-            old = [StoredChunk(row.id, row.ordinal, row.content_hash) for row in result]
-        change = reconcile(old, prepared.chunks)
+        stored = await self._stored(document_id, new=new)
+        sections = reconcile(stored.sections, prepared.sections)
+        chunks = reconcile(stored.chunks, prepared.chunks)
+        units = reconcile(stored.code_units, prepared.code_units)
+        # Each new row's ID is chosen here, so links can name it before it is read back.
+        section_ids = _ids(sections.kept, (s.ordinal for s in sections.added))
+        chunk_ids = _ids(chunks.kept, (c.ordinal for c in chunks.added))
+        unit_ids = _ids(units.kept, (u.ordinal for u in units.added))
+        document = {"document_id": document_id}
 
+        # 1. Sections: kept ones to their new place, then the new ones.
+        await self._move("sections", sections.moved)
+        if sections.added:
+            await self._defer("sections")
+        await self._run(
+            _ADD_SECTION,
+            [
+                {
+                    **document,
+                    "id": section_ids[s.ordinal],
+                    "ordinal": s.ordinal,
+                    "heading_path": list(s.heading_path),
+                    "heading_text": s.heading_text,
+                    "content": s.content,
+                    "content_hash": s.content_hash,
+                }
+                for s in sections.added
+            ],
+        )
+
+        # 2. Code units: a kept one may change place or section (its section was replaced).
+        by_ordinal = {u.ordinal: u for u in prepared.code_units}
+        placed = [
+            {"id": i, "ordinal": o, "section_id": section_ids[by_ordinal[o].section]}
+            for i, o in units.kept
+            if (o, section_ids[by_ordinal[o].section]) != stored.unit_places[i]
+        ]
+        if placed or units.added:
+            await self._defer("code_units")
+        await self._run(_PLACE_CODE_UNIT, placed)
+        await self._run(
+            _ADD_CODE_UNIT,
+            [
+                {
+                    **document,
+                    "id": unit_ids[u.ordinal],
+                    "section_id": section_ids[u.section],
+                    "ordinal": u.ordinal,
+                    "steps": list(u.steps),
+                    "lead_in": u.lead_in,
+                    "code": u.code,
+                    "output": u.output,
+                    "content_hash": u.content_hash,
+                }
+                for u in units.added
+            ],
+        )
+
+        # 3. Chunks: removed ones first (their links go with them), moved, then new.
+        await self._run(_DROP["chunks"], [{"id": i} for i in chunks.removed])
+        await self._move("chunks", chunks.moved)
+        await self._run(
+            _ADD_CHUNK,
+            [
+                {
+                    **document,
+                    "id": chunk_ids[c.ordinal],
+                    "ordinal": c.ordinal,
+                    "heading_path": list(c.heading_path),
+                    "heading_text": c.heading_text,
+                    "content": c.content,
+                    "content_hash": c.content_hash,
+                }
+                for c in chunks.added
+            ],
+        )
+
+        # 4. Links: only the difference. A removed chunk's links are already gone.
+        wanted = wanted_links(
+            prepared.links, chunks=chunk_ids, sections=section_ids, code_units=unit_ids
+        )
+        gone = set(chunks.removed)
+        await self._run(
+            _UNLINK_SECTION,
+            [
+                {"chunk_id": c, "section_id": s}
+                for c, s in sorted(stored.links.sections - wanted.sections)
+                if c not in gone
+            ],
+        )
+        await self._run(
+            _UNLINK_CODE,
+            [
+                {"chunk_id": c, "code_unit_id": u}
+                for c, u, _, _ in sorted(stored.links.code - wanted.code)
+                if c not in gone
+            ],
+        )
+        await self._run(
+            _LINK_SECTION,
+            [
+                {**document, "chunk_id": c, "section_id": s}
+                for c, s in sorted(wanted.sections - stored.links.sections)
+            ],
+        )
+        await self._run(
+            _LINK_CODE,
+            [
+                {**document, "chunk_id": c, "code_unit_id": u, "part": part, "parts": parts}
+                for c, u, part, parts in sorted(wanted.code - stored.links.code)
+            ],
+        )
+
+        # 5. Only now, with nothing naming them, the old code units, then the old sections.
+        await self._run(_DROP["code_units"], [{"id": i} for i in units.removed])
+        await self._run(_DROP["sections"], [{"id": i} for i in sections.removed])
+
+        for kind, change in (("sections", sections), ("chunks", chunks), ("code_units", units)):
+            self.counts[kind]["added"] += len(change.added)
+            self.counts[kind]["kept"] += len(change.kept)
+            self.counts[kind]["removed"] += len(change.removed)
+
+    async def _stored(self, document_id: Any, *, new: bool) -> _StoredRows:
+        if new:
+            return _StoredRows()
+        values = {"document_id": document_id}
+
+        async def rows(statement: Any) -> list[Any]:
+            return list(await self.connection.execute(statement, values))
+
+        units = await rows(_CODE_UNITS)
+        return _StoredRows(
+            sections=[Stored(r.id, r.ordinal, r.content_hash) for r in await rows(_SECTIONS)],
+            chunks=[Stored(r.id, r.ordinal, r.content_hash) for r in await rows(_CHUNKS)],
+            code_units=[Stored(r.id, r.ordinal, r.content_hash) for r in units],
+            unit_places={r.id: (r.ordinal, r.section_id) for r in units},
+            links=Links(
+                frozenset((r.chunk_id, r.section_id) for r in await rows(_SECTION_LINKS)),
+                frozenset(
+                    (r.chunk_id, r.code_unit_id, r.part, r.parts) for r in await rows(_CODE_LINKS)
+                ),
+            ),
+        )
+
+    async def _run(self, statement: Any, rows: list[dict[str, Any]]) -> None:
         # No statement without rows: an empty one would still fire statement-level triggers.
-        if change.removed:
-            await self.connection.execute(_DROP_CHUNK, [{"id": i} for i in change.removed])
-        if change.moved:
-            if not self.deferred:
-                await self.connection.execute(_DEFER)
-                self.deferred = True
-            await self.connection.execute(
-                _MOVE_CHUNK, [{"id": i, "ordinal": ordinal} for i, ordinal in change.moved]
-            )
-        if change.added:
-            await self.connection.execute(
-                _ADD_CHUNK,
-                [
-                    {
-                        "document_id": document_id,
-                        "ordinal": chunk.ordinal,
-                        "heading_path": list(chunk.heading_path),
-                        "heading_text": chunk.heading_text,
-                        "content": chunk.content,
-                        "content_hash": chunk.content_hash,
-                    }
-                    for chunk in change.added
-                ],
-            )
-        self.counts["added"] += len(change.added)
-        self.counts["kept"] += change.kept
-        self.counts["removed"] += len(change.removed)
+        if rows:
+            await self.connection.execute(statement, rows)
+
+    async def _move(self, table: str, moved: Iterable[tuple[uuid.UUID, int]]) -> None:
+        rows = [{"id": i, "ordinal": ordinal} for i, ordinal in moved]
+        if rows:
+            await self._defer(table)
+        await self._run(_MOVE[table], rows)
+
+    async def _defer(self, table: str) -> None:
+        if table not in self.deferred:  # once per transaction is enough
+            await self.connection.execute(_DEFER[table])
+            self.deferred.add(table)
 
 
 async def _lock(connection: AsyncConnection, source: Source, timeout_ms: int) -> None:

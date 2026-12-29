@@ -2,8 +2,9 @@
 
 A user reads a document when an access entry names one of their teams, one of their roles or
 them, and when the policy lets them read runbooks at all: Postgres is told what effective() allows,
-so an admin who also holds another role reads nothing, as in the code. A chunk is readable when
-its document is. Of the access entries, a user sees only those that name them.
+so an admin who also holds another role reads nothing, as in the code. A chunk, a section, a code
+unit and a link between them are readable when their document is. Of the access entries, a user
+sees only those that name them.
 
 The demo users are the realm's, with their roles and teams. What each may read is written out in
 full, never computed the way the rules compute it.
@@ -98,11 +99,34 @@ async def engine(
                 " VALUES (%s, %s, %s)",
                 (document[0], grantee_type, grantee),
             )
-        admin.execute(
+        chunk = admin.execute(
             "INSERT INTO remitops.chunks"
             " (document_id, ordinal, heading_text, content, content_hash)"
-            " VALUES (%s, 0, '', %s, repeat('0', 64))",
+            " VALUES (%s, 0, '', %s, repeat('0', 64)) RETURNING id",
             (document[0], f"The text of {title}."),
+        ).fetchone()
+        section = admin.execute(
+            "INSERT INTO remitops.sections"
+            " (document_id, ordinal, heading_text, content, content_hash)"
+            " VALUES (%s, 0, '', %s, repeat('1', 64)) RETURNING id",
+            (document[0], f"The section of {title}."),
+        ).fetchone()
+        assert chunk is not None and section is not None
+        unit = admin.execute(
+            "INSERT INTO remitops.code_units (document_id, section_id, ordinal, code, content_hash)"
+            " VALUES (%s, %s, 0, %s, repeat('2', 64)) RETURNING id",
+            (document[0], section[0], f"The code of {title}."),
+        ).fetchone()
+        assert unit is not None
+        admin.execute(
+            "INSERT INTO remitops.chunk_sections (document_id, chunk_id, section_id)"
+            " VALUES (%s, %s, %s)",
+            (document[0], chunk[0], section[0]),
+        )
+        admin.execute(
+            "INSERT INTO remitops.chunk_code_units"
+            " (document_id, chunk_id, code_unit_id, part, parts) VALUES (%s, %s, %s, 1, 1)",
+            (document[0], chunk[0], unit[0]),
         )
     engine = create_async_engine(url_for(migrated, APP_ROLE, APP_PASSWORD))
     yield engine
@@ -134,6 +158,45 @@ async def test_each_demo_user_reads_exactly_the_chunks_of_their_documents(
     found = await titles(engine, USERS[name], "SELECT content FROM remitops.chunks")
 
     assert found == {f"The text of {title}." for title in READS[name]}
+
+
+# What each query returns for one document; a user must read it for exactly their documents.
+PARTS = {
+    "sections": ("SELECT content FROM remitops.sections", "The section of {}."),
+    "code_units": ("SELECT code FROM remitops.code_units", "The code of {}."),
+    "chunk_sections": (
+        "SELECT s.content FROM remitops.chunk_sections l"
+        " JOIN remitops.sections s ON s.id = l.section_id",
+        "The section of {}.",
+    ),
+    "chunk_code_units": (
+        "SELECT u.code FROM remitops.chunk_code_units l"
+        " JOIN remitops.code_units u ON u.id = l.code_unit_id",
+        "The code of {}.",
+    ),
+    # The link rows themselves, without a join that row-level security would filter anyway.
+    "links_alone": (
+        "SELECT document_id::text FROM remitops.chunk_sections"
+        " UNION ALL SELECT document_id::text FROM remitops.chunk_code_units",
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("part", PARTS)
+@pytest.mark.parametrize("name", USERS)
+async def test_each_demo_user_reads_exactly_the_sections_code_and_links_of_their_documents(
+    engine: AsyncEngine, name: str, part: str
+) -> None:
+    query, shape = PARTS[part]
+
+    found = await titles(engine, USERS[name], query)
+
+    if shape is None:  # two links per document, both naming it
+        ids = await titles(engine, USERS[name], "SELECT id::text FROM remitops.documents")
+        assert found == ids and len(ids) == len(READS[name])
+    else:
+        assert found == {shape.format(title) for title in READS[name]}
 
 
 async def test_an_admin_who_also_responds_still_reads_nothing(engine: AsyncEngine) -> None:
@@ -183,8 +246,26 @@ async def test_a_user_sees_only_the_access_entries_that_name_them(engine: AsyncE
         "INSERT INTO remitops.document_acl (document_id, grantee_type, grantee)"
         " SELECT id, 'team', 'storefront' FROM remitops.documents",
         "DELETE FROM remitops.document_acl",
+        "INSERT INTO remitops.sections (document_id, ordinal, heading_text, content, content_hash)"
+        " SELECT id, 1, '', 'planted', repeat('1', 64) FROM remitops.documents",
+        "UPDATE remitops.code_units SET code = 'planted'",
+        "DELETE FROM remitops.code_units",
+        "INSERT INTO remitops.chunk_sections (document_id, chunk_id, section_id)"
+        " SELECT c.document_id, c.id, s.id FROM remitops.chunks c, remitops.sections s",
+        "DELETE FROM remitops.chunk_code_units",
     ],
-    ids=["add-a-chunk", "change-a-document", "delete-chunks", "grant-access", "remove-access"],
+    ids=[
+        "add-a-chunk",
+        "change-a-document",
+        "delete-chunks",
+        "grant-access",
+        "remove-access",
+        "add-a-section",
+        "change-code",
+        "delete-code",
+        "add-a-link",
+        "remove-a-link",
+    ],
 )
 async def test_the_application_cannot_change_what_it_may_read(
     engine: AsyncEngine, statement: str

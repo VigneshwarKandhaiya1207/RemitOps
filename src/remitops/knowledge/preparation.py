@@ -1,16 +1,19 @@
-"""Preparing a fetched file for storage, and matching its chunks to the stored ones (ADR-0005).
+"""Preparing a fetched file for storage, and matching its rows to the stored ones (ADR-0005, 0007).
 
-A file is redacted whole, then titled and chunked from the redacted text: a secret spanning two
-chunks cannot escape in halves, and nothing personal is stored in a title, a heading or a chunk.
-Each chunk is hashed over the exact text that is embedded, its heading path and content.
+A file is redacted whole, then titled and split from the redacted text into sections, chunks
+and code units: a secret spanning two chunks cannot escape in halves, and nothing personal is
+stored in a title, a heading, a section, a chunk or a code unit. Each is hashed over its heading
+path and content, the exact text a chunk is embedded as.
 
 A document's chunks record what made them, as two keys: the chunking key (the chunker's version,
 its limits and the token counter, everything its output depends on) and the redaction version.
 A document whose keys differ from the current ones is chunked again.
 
-When a document is chunked again, its new chunks are matched to the stored ones by hash, in
-order. A match keeps its row and ID, so its embeddings and any citation of it stay valid, and is
-moved only if its place changed. This module holds no database code: ingest writes the result.
+When a document is chunked again, its new rows of each kind are matched to the stored ones by
+hash, in order. A match keeps its row and ID, so a chunk's embeddings and any citation of it stay
+valid, and is moved only if its place changed. The links from each chunk to the sections it
+covers and the code it holds are then given by ID (wanted_links), for ingest to compare with the
+stored ones. This module holds no database code: ingest writes the result.
 """
 
 import hashlib
@@ -19,6 +22,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from remitops.core.settings import KnowledgeSettings
 from remitops.harness.redaction import Redactor, load_redactor
@@ -27,10 +31,11 @@ from remitops.knowledge.chunking import (
     DEFAULT_LIMITS,
     SEPARATOR,
     ChunkLimits,
+    ChunkLinks,
     TokenCounter,
-    chunk_document,
     embedded_text,
     estimate_tokens,
+    split_document,
 )
 from remitops.knowledge.github import FetchedFile, title_of
 
@@ -53,10 +58,37 @@ class PreparedChunk:
 
 
 @dataclass(frozen=True)
+class PreparedSection:
+    ordinal: int
+    heading_path: tuple[str, ...]
+    heading_text: str
+    content: str  # as written, without the sections under it
+    content_hash: str  # SHA-256 of the heading text, a blank line, the content
+
+
+@dataclass(frozen=True)
+class PreparedCodeUnit:
+    ordinal: int
+    section: int  # the ordinal of its section
+    steps: tuple[str, ...]
+    lead_in: str
+    code: str
+    output: str
+    content_hash: str  # SHA-256 of its section's heading text, a blank line, its content
+
+
+@dataclass(frozen=True)
 class Prepared:
     title: str
     chunks: tuple[PreparedChunk, ...]
     redacted: dict[str, int]  # how many of each kind were removed, never what
+    sections: tuple[PreparedSection, ...] = ()
+    code_units: tuple[PreparedCodeUnit, ...] = ()
+    links: tuple[ChunkLinks, ...] = ()  # one for each chunk, in the same order, by ordinal
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 class Preparer:
@@ -81,19 +113,44 @@ class Preparer:
 
     def prepare(self, file: FetchedFile) -> Prepared:
         redacted = self.redactor.redact(file.text)
-        chunks = tuple(
-            PreparedChunk(
-                ordinal=chunk.ordinal,
-                heading_path=chunk.heading_path,
-                heading_text=SEPARATOR.join(chunk.heading_path),
-                content=chunk.content,
-                content_hash=hashlib.sha256(embedded_text(chunk).encode()).hexdigest(),
-            )
-            for chunk in chunk_document(
-                file.path, redacted.text, limits=self.limits, count=self.count
-            )
+        split = split_document(file.path, redacted.text, limits=self.limits, count=self.count)
+        return Prepared(
+            title=title_of(file.path, redacted.text),
+            chunks=tuple(
+                PreparedChunk(
+                    ordinal=chunk.ordinal,
+                    heading_path=chunk.heading_path,
+                    heading_text=SEPARATOR.join(chunk.heading_path),
+                    content=chunk.content,
+                    content_hash=_sha256(embedded_text(chunk)),
+                )
+                for chunk in split.chunks
+            ),
+            redacted=redacted.counts,
+            sections=tuple(
+                PreparedSection(
+                    ordinal=section.ordinal,
+                    heading_path=section.heading_path,
+                    heading_text=SEPARATOR.join(section.heading_path),
+                    content=section.content,
+                    content_hash=_sha256(embedded_text(section)),
+                )
+                for section in split.sections
+            ),
+            code_units=tuple(
+                PreparedCodeUnit(
+                    ordinal=unit.ordinal,
+                    section=unit.section,
+                    steps=unit.steps,
+                    lead_in=unit.lead_in,
+                    code=unit.code,
+                    output=unit.output,
+                    content_hash=_sha256(embedded_text(unit)),
+                )
+                for unit in split.code_units
+            ),
+            links=split.links,
         )
-        return Prepared(title_of(file.path, redacted.text), chunks, redacted.counts)
 
 
 def preparer(knowledge: KnowledgeSettings, redaction_path: Path) -> Preparer:
@@ -117,36 +174,74 @@ def stale(
 
 
 @dataclass(frozen=True)
-class StoredChunk:
+class Stored:
+    """A stored section, chunk or code unit, as far as matching needs it."""
+
     id: uuid.UUID
     ordinal: int
     content_hash: str
 
 
+class _Hashed(Protocol):
+    @property
+    def ordinal(self) -> int: ...
+
+    @property
+    def content_hash(self) -> str: ...
+
+
 @dataclass(frozen=True)
-class Reconciliation:
-    moved: tuple[tuple[uuid.UUID, int], ...]  # kept chunks whose place changed: id, new place
-    kept: int  # stored chunks matched by a new one, moved or not
-    added: tuple[PreparedChunk, ...]
+class Reconciliation[T]:
+    moved: tuple[tuple[uuid.UUID, int], ...]  # kept rows whose place changed: id, new place
+    kept: tuple[tuple[uuid.UUID, int], ...]  # every stored row matched by a new one: id, place
+    added: tuple[T, ...]
     removed: tuple[uuid.UUID, ...]
 
 
-def reconcile(old: Iterable[StoredChunk], new: Iterable[PreparedChunk]) -> Reconciliation:
-    """Match new chunks to stored ones by hash; identical chunks are paired in order."""
-    waiting: defaultdict[str, deque[StoredChunk]] = defaultdict(deque)
+def reconcile[T: _Hashed](old: Iterable[Stored], new: Iterable[T]) -> Reconciliation[T]:
+    """Match new rows to stored ones by hash; identical rows are paired in order."""
+    waiting: defaultdict[str, deque[Stored]] = defaultdict(deque)
     for stored in sorted(old, key=lambda c: c.ordinal):
         waiting[stored.content_hash].append(stored)
 
     moved: list[tuple[uuid.UUID, int]] = []
-    added: list[PreparedChunk] = []
-    kept = 0
+    kept: list[tuple[uuid.UUID, int]] = []
+    added: list[T] = []
     for fresh in new:
         if waiting[fresh.content_hash]:
             match = waiting[fresh.content_hash].popleft()
-            kept += 1
+            kept.append((match.id, fresh.ordinal))
             if match.ordinal != fresh.ordinal:
                 moved.append((match.id, fresh.ordinal))
         else:
             added.append(fresh)
-    left = sorted((c for chunks in waiting.values() for c in chunks), key=lambda c: c.ordinal)
-    return Reconciliation(tuple(moved), kept, tuple(added), tuple(c.id for c in left))
+    left = sorted((c for rows in waiting.values() for c in rows), key=lambda c: c.ordinal)
+    return Reconciliation(tuple(moved), tuple(kept), tuple(added), tuple(c.id for c in left))
+
+
+@dataclass(frozen=True)
+class Links:
+    """Which sections each chunk covers and which code it holds, by ID."""
+
+    sections: frozenset[tuple[uuid.UUID, uuid.UUID]]  # chunk, section
+    code: frozenset[tuple[uuid.UUID, uuid.UUID, int, int]]  # chunk, code unit, part, parts
+
+
+def wanted_links(
+    links: Iterable[ChunkLinks],
+    *,
+    chunks: Mapping[int, uuid.UUID],
+    sections: Mapping[int, uuid.UUID],
+    code_units: Mapping[int, uuid.UUID],
+) -> Links:
+    """The links of a prepared document, given each row's ID by its place.
+
+    Every row is stored before it is linked, so a place without an ID is a bug: KeyError.
+    """
+    covered: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    held: set[tuple[uuid.UUID, uuid.UUID, int, int]] = set()
+    for ordinal, link in enumerate(links):
+        chunk = chunks[ordinal]
+        covered.update((chunk, sections[section]) for section in link.sections)
+        held.update((chunk, code_units[c.unit], c.part, c.parts) for c in link.code)
+    return Links(frozenset(covered), frozenset(held))

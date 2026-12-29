@@ -8,9 +8,11 @@ audit entry is saved with the documents, or neither is.
 A second run at the same commit therefore writes no document, and two runs at once write the
 source once: the second waits for the lock, then finds nothing to change.
 
-Each new or changed file is redacted, titled and chunked from the redacted text. Its chunks are
-matched to the stored ones by the hash of their embedded text: a match keeps its row and ID, and
-is moved only if its place changed; an unchanged row is never written (ADR-0005).
+Each new or changed file is redacted, titled and split from the redacted text into sections,
+chunks and code units. Each kind is matched to the stored rows by the hash of its heading path
+and content: a match keeps its row and ID, and is moved only if its place changed; an unchanged
+row is never written (ADR-0005). The links from each chunk to the sections it covers and the
+code it holds are compared with the stored ones, and only the difference is written (ADR-0007).
 """
 
 import asyncio
@@ -30,9 +32,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from remitops.core.db_bootstrap import INGEST_ROLE, MIGRATOR_ROLE, BootstrapSettings
 from remitops.harness.redaction import load_redactor
 from remitops.knowledge.chunking import ChunkLimits
-from remitops.knowledge.github import FetchError, Limits
+from remitops.knowledge.github import FetchedFile, FetchError, Limits
 from remitops.knowledge.ingest import IngestError, Summary, ingest, lock_key
-from remitops.knowledge.preparation import Preparer
+from remitops.knowledge.preparation import Prepared, Preparer
 from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.sources import Source
 from tests.integration.conftest import INGEST_PASSWORD, MIGRATOR_PASSWORD, url_for
@@ -173,7 +175,9 @@ async def test_the_first_run_writes_each_file_with_the_registrys_owner_and_reade
         unchanged=0,
         skipped={},
         rechunked=0,
+        sections={"added": 2, "kept": 0, "removed": 0},
         chunks={"added": 2, "kept": 0, "removed": 0},
+        code_units={"added": 0, "kept": 0, "removed": 0},
         redacted={},
     )
 
@@ -198,7 +202,9 @@ async def test_the_audit_entry_records_the_counts_and_nothing_from_the_files(
                 "unchanged": 0,
                 "skipped": {"not_utf8": 1},
                 "rechunked": 0,
+                "sections": {"added": 1, "kept": 0, "removed": 0},
                 "chunks": {"added": 1, "kept": 0, "removed": 0},
+                "code_units": {"added": 0, "kept": 0, "removed": 0},
                 "redacted": {},
             },
         )
@@ -381,10 +387,16 @@ def ids(admin: Conn, path: str = PATH) -> dict[str, Any]:
 
 
 def versions(admin: Conn) -> dict[str, str]:
-    """Each chunk's and document's row version: a row any statement wrote gets a new one."""
+    """Each row's version, by its id (a link's by its two ids): a row any statement wrote gets a
+    new one. Documents, sections, chunks, code units and the links between them."""
     rows = admin.execute(
         "SELECT id::text, xmin::text FROM remitops.chunks"
         " UNION ALL SELECT id::text, xmin::text FROM remitops.documents"
+        " UNION ALL SELECT id::text, xmin::text FROM remitops.sections"
+        " UNION ALL SELECT id::text, xmin::text FROM remitops.code_units"
+        " UNION ALL SELECT chunk_id || '>' || section_id, xmin::text FROM remitops.chunk_sections"
+        " UNION ALL SELECT chunk_id || '>' || code_unit_id, xmin::text"
+        " FROM remitops.chunk_code_units"
     ).fetchall()
     return dict(rows)
 
@@ -432,7 +444,8 @@ async def test_a_second_run_writes_no_row(admin: Conn, engine: AsyncEngine) -> N
 
     assert versions(admin) == before
     assert (summary.unchanged, summary.rechunked) == (2, 0)
-    assert summary.chunks == {"added": 0, "kept": 0, "removed": 0}
+    nothing = {"added": 0, "kept": 0, "removed": 0}
+    assert (summary.sections, summary.chunks, summary.code_units) == (nothing, nothing, nothing)
 
 
 async def test_editing_one_section_changes_only_its_chunk(admin: Conn, engine: AsyncEngine) -> None:
@@ -554,6 +567,144 @@ async def test_full_text_search_finds_headings_first(admin: Conn, engine: AsyncE
 
     # Headings are weighted A, content B: "diagnosis" is a heading, "logs" only content.
     assert (found("diagnosis:A"), found("logs:A"), found("logs:B")) == (1, 0, 1)
+
+
+# --- Sections, code units and the links from each chunk ---------------------------------------
+
+STEPS = (
+    b"# Checkout\n\n## Diagnosis\n\nRead the logs.\n\n## Mitigation\n\n"
+    b"1. Restart the pods:\n\n   ```sh\n   kubectl rollout restart deployment/checkout\n   ```\n\n"
+    b"2. Check them:\n\n   ```sh\n   kubectl get pods\n   ```\n"
+)
+WATCHED = STEPS.replace(b"kubectl get pods", b"kubectl get pods --watch")
+# A chunk per step: the Diagnosis chunk, then "1. Restart the pods:", then that step with its
+# code, then step 2 with its code. Editing step 2's code leaves the first three chunks as they are.
+EACH_STEP = Preparer(
+    REDACTOR,
+    ChunkLimits(target_tokens=30, overlap=0.0, merge_below_tokens=0, code_max_tokens=30),
+)
+
+
+def sections(admin: Conn, path: str = PATH) -> list[tuple[Any, ...]]:
+    """A document's sections in order: ordinal, id, heading path, heading text, content, hash."""
+    return admin.execute(
+        "SELECT s.ordinal, s.id, s.heading_path, s.heading_text, s.content, s.content_hash"
+        " FROM remitops.sections s JOIN remitops.documents d ON d.id = s.document_id"
+        " WHERE d.path = %s ORDER BY s.ordinal",
+        (path,),
+    ).fetchall()
+
+
+def code_units(admin: Conn, path: str = PATH) -> list[tuple[Any, ...]]:
+    """A document's code units in order: ordinal, id, section id, steps, lead-in, code, output,
+    hash."""
+    return admin.execute(
+        "SELECT u.ordinal, u.id, u.section_id, u.steps, u.lead_in, u.code, u.output,"
+        " u.content_hash FROM remitops.code_units u"
+        " JOIN remitops.documents d ON d.id = u.document_id WHERE d.path = %s ORDER BY u.ordinal",
+        (path,),
+    ).fetchall()
+
+
+def links(admin: Conn, path: str = PATH) -> tuple[set[Any], set[Any]]:
+    """The links by place: (chunk, section), and (chunk, code unit, part, parts)."""
+    covered = admin.execute(
+        "SELECT c.ordinal, s.ordinal FROM remitops.chunk_sections l"
+        " JOIN remitops.chunks c ON c.id = l.chunk_id"
+        " JOIN remitops.sections s ON s.id = l.section_id"
+        " JOIN remitops.documents d ON d.id = l.document_id WHERE d.path = %s",
+        (path,),
+    ).fetchall()
+    held = admin.execute(
+        "SELECT c.ordinal, u.ordinal, l.part, l.parts FROM remitops.chunk_code_units l"
+        " JOIN remitops.chunks c ON c.id = l.chunk_id"
+        " JOIN remitops.code_units u ON u.id = l.code_unit_id"
+        " JOIN remitops.documents d ON d.id = l.document_id WHERE d.path = %s",
+        (path,),
+    ).fetchall()
+    return set(covered), set(held)
+
+
+def prepared(text: bytes, preparer: Preparer = EACH_STEP) -> Prepared:
+    return preparer.prepare(FetchedFile(PATH, text.decode(), "0" * 64, title=""))
+
+
+async def test_sections_code_units_and_links_are_stored_as_prepared(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    summary = await run(engine, checkout(STEPS), preparer=EACH_STEP)
+
+    expected = prepared(STEPS)
+    assert [(r[0], tuple(r[2]), r[3], r[4], r[5]) for r in sections(admin)] == [
+        (s.ordinal, s.heading_path, s.heading_text, s.content, s.content_hash)
+        for s in expected.sections
+    ]
+    section_ids = [row[1] for row in sections(admin)]
+    assert [(r[0], r[2], tuple(r[3]), r[4], r[5], r[6], r[7]) for r in code_units(admin)] == [
+        (u.ordinal, section_ids[u.section], u.steps, u.lead_in, u.code, u.output, u.content_hash)
+        for u in expected.code_units
+    ]
+    assert links(admin) == (
+        {(0, 0), (1, 1), (2, 1), (3, 1)},
+        {(2, 0, 1, 1), (3, 1, 1, 1)},
+    )
+    assert summary.sections == {"added": 3, "kept": 0, "removed": 0}  # and one for scale.md
+    assert summary.code_units == {"added": 2, "kept": 0, "removed": 0}
+
+
+async def test_a_second_run_writes_no_section_code_unit_or_link(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    await run(engine, checkout(STEPS), preparer=EACH_STEP)
+    before = versions(admin)
+
+    summary = await run(engine, checkout(STEPS), preparer=EACH_STEP)
+
+    assert versions(admin) == before
+    nothing = {"added": 0, "kept": 0, "removed": 0}
+    assert (summary.sections, summary.chunks, summary.code_units) == (nothing, nothing, nothing)
+
+
+async def test_editing_one_command_replaces_its_code_unit_and_relinks_the_kept_chunks(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    await run(engine, checkout(STEPS), preparer=EACH_STEP)
+    before = versions(admin)
+    (_, diagnosis, *_), (_, mitigation, *_) = sections(admin)
+    (_, restart, *_), (_, check, *_) = code_units(admin)
+    chunk_ids = [row[1] for row in chunks(admin)]
+
+    summary = await run(engine, checkout(WATCHED), preparer=EACH_STEP)
+
+    (_, diagnosis_after, *_), (_, mitigation_after, *_) = sections(admin)
+    units = code_units(admin)
+    assert diagnosis_after == diagnosis and mitigation_after != mitigation
+    assert [u[1] for u in units] == [restart, units[1][1]] and units[1][1] != check
+    assert [u[2] for u in units] == [mitigation_after, mitigation_after]  # restart moved with it
+    assert units[1][5] == "   ```sh\n   kubectl get pods --watch\n   ```"
+    assert [row[1] for row in chunks(admin)][:3] == chunk_ids[:3]  # the first three are kept
+    assert links(admin) == (
+        {(0, 0), (1, 1), (2, 1), (3, 1)},  # chunks 1 and 2 now cover the new Mitigation
+        {(2, 0, 1, 1), (3, 1, 1, 1)},
+    )
+    # Not even rewritten: the Diagnosis section, the three kept chunks, and the one link that
+    # did not change. Only their links to Mitigation were replaced.
+    untouched = [str(diagnosis), *map(str, chunk_ids[:3]), f"{chunk_ids[0]}>{diagnosis}"]
+    assert {key: versions(admin)[key] for key in untouched} == {k: before[k] for k in untouched}
+    one_each = {"added": 1, "kept": 1, "removed": 1}
+    assert (summary.sections, summary.code_units) == (one_each, one_each)  # scale.md untouched
+    assert summary.chunks == {"added": 1, "kept": 3, "removed": 1}
+
+
+async def test_a_file_gone_from_the_folder_takes_its_sections_and_code_units(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    await run(engine, checkout(STEPS), preparer=EACH_STEP)
+
+    await run(engine, github({"runbooks/scale.md": SCALE}), preparer=EACH_STEP)
+
+    assert (sections(admin), code_units(admin), links(admin)) == ([], [], (set(), set()))
+    assert sections(admin, "runbooks/scale.md")  # the other document keeps its own
 
 
 async def test_a_file_gone_from_the_folder_takes_its_chunks(
