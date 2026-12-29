@@ -39,7 +39,7 @@ def chunking_key(limits: ChunkLimits, tokens: str = "estimate") -> str:
     """Everything a document's chunks depend on, besides its text and the redaction."""
     return (
         f"chunker={CHUNKER_VERSION};target={limits.target_tokens};overlap={limits.overlap};"
-        f"merge={limits.merge_below_tokens};tokens={tokens}"
+        f"merge={limits.merge_below_tokens};code={limits.code_max_tokens};tokens={tokens}"
     )
 
 
@@ -102,6 +102,7 @@ def preparer(knowledge: KnowledgeSettings, redaction_path: Path) -> Preparer:
         target_tokens=knowledge.chunk_target_tokens,
         overlap=knowledge.chunk_overlap,
         merge_below_tokens=knowledge.chunk_merge_below_tokens,
+        code_max_tokens=knowledge.chunk_code_max_tokens,
     )
     return Preparer(load_redactor(redaction_path), limits)
 
