@@ -1,5 +1,5 @@
 {
-  "version": "3",
+  "version": "4",
   "documents": {
     "alert-runbook.md": {
       "chunks": [
@@ -237,6 +237,262 @@
         }
       ]
     },
+    "large-manifest.md": {
+      "chunks": [
+        {
+          "ordinal": 0,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Meaning"
+          ],
+          "sections": [
+            0
+          ],
+          "code": [],
+          "content": "A new version of the example web application has not become available within the expected\ntime after a rollout started."
+        },
+        {
+          "ordinal": 1,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              0,
+              1,
+              1
+            ],
+            [
+              1,
+              1,
+              1
+            ]
+          ],
+          "content": "1. Check the rollout and the pods it created:\n\n   ```console\n   $ kubectl rollout status deployment/example-web -n example-web --timeout=60s\n   Waiting for deployment \"example-web\" rollout to finish: 1 of 3 updated replicas are available...\n   error: timed out waiting for the condition\n   $ kubectl get pods -n example-web -l app.kubernetes.io/name=example-web\n   NAME                           READY   STATUS             RESTARTS\n   example-web-6c9f8d7b5d-abcde   0/1     CrashLoopBackOff   4\n   example-web-7f6d5c4b3a-fghij   1/1     Running            0\n   ```\n2. Write the settings the new version expects, then restart it:\n\n   ```bash\n   kubectl create configmap example-web-settings \\\n     --namespace example-web \\\n     --from-literal=LOG_LEVEL=info \\\n     --dry-run=client -o yaml | kubectl apply -f -\n   cat <<'EOF' > example-web-patch.yaml\n   spec:\n     template:\n       metadata:\n         annotations:\n           example.io/restarted-by: runbook\n   EOF\n   kubectl patch deployment example-web -n example-web --patch-file example-web-patch.yaml\n   ```"
+        },
+        {
+          "ordinal": 2,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              1,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n   below is one resource:\n\n   ```yaml\n   apiVersion: v1\n   kind: Namespace\n   metadata:\n     name: example-web\n     labels:\n       app.kubernetes.io/part-of: example-platform\n   ---\n   apiVersion: v1\n   kind: ConfigMap\n   metadata:\n     name: example-web-scripts\n     namespace: example-web\n   data:\n     # Run by the readiness probe; it must stay a single script.\n     ready.sh: |\n       #!/bin/sh\n       set -eu\n       test -f /var/run/example-web/started\n       wget -q -O /dev/null http://localhost:8080/healthz\n       wget -q -O /dev/null http://localhost:8080/ready\n     drain.sh: |\n       #!/bin/sh\n       set -eu\n       touch /var/run/example-web/draining\n       sleep 15\n   ```"
+        },
+        {
+          "ordinal": 3,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              2,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   ---\n   apiVersion: apps/v1\n   kind: Deployment\n   metadata:\n     name: example-web\n     namespace: example-web\n     labels:\n       app.kubernetes.io/name: example-web\n       app.kubernetes.io/part-of: example-platform\n   ```"
+        },
+        {
+          "ordinal": 4,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              3,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   spec:\n     replicas: 3\n     revisionHistoryLimit: 5\n     strategy:\n       type: RollingUpdate\n       rollingUpdate:\n         maxSurge: 1\n         maxUnavailable: 0\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ```"
+        },
+        {
+          "ordinal": 5,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              4,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   spec:\n     template:\n       metadata:\n         labels:\n           app.kubernetes.io/name: example-web\n           app.kubernetes.io/part-of: example-platform\n   ```"
+        },
+        {
+          "ordinal": 6,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              5,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   spec:\n     template:\n       spec:\n         serviceAccountName: example-web\n         terminationGracePeriodSeconds: 30\n         securityContext:\n           runAsNonRoot: true\n           seccompProfile:\n             type: RuntimeDefault\n   ```"
+        },
+        {
+          "ordinal": 7,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              6,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   spec:\n     template:\n       spec:\n         containers:\n         - name: web\n           image: registry.example.io/example/web:2.4.1\n           imagePullPolicy: IfNotPresent\n           ports:\n           - name: http\n             containerPort: 8080\n           - name: metrics\n             containerPort: 9090\n           envFrom:\n           - configMapRef:\n               name: example-web-settings\n           resources:\n             requests:\n               cpu: 250m\n               memory: 256Mi\n             limits:\n               cpu: \"1\"\n               memory: 512Mi\n           readinessProbe:\n             exec:\n               command: [\"/bin/sh\", \"/scripts/ready.sh\"]\n             initialDelaySeconds: 5\n             periodSeconds: 10\n           livenessProbe:\n             httpGet:\n               path: /healthz\n               port: http\n             initialDelaySeconds: 15\n             periodSeconds: 20\n           lifecycle:\n             preStop:\n               exec:\n                 command: [\"/bin/sh\", \"/scripts/drain.sh\"]\n           volumeMounts:\n           - name: scripts\n             mountPath: /scripts\n             readOnly: true\n           - name: run\n             mountPath: /var/run/example-web\n   ```"
+        },
+        {
+          "ordinal": 8,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              7,
+              8
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   spec:\n     template:\n       spec:\n         volumes:\n         - name: scripts\n           configMap:\n             name: example-web-scripts\n             defaultMode: 365\n         - name: run\n           emptyDir: {}\n         affinity:\n           podAntiAffinity:\n             preferredDuringSchedulingIgnoredDuringExecution:\n             - weight: 100\n               podAffinityTerm:\n                 topologyKey: kubernetes.io/hostname\n                 labelSelector:\n                   matchLabels:\n                     app.kubernetes.io/name: example-web\n         topologySpreadConstraints:\n         - maxSkew: 1\n           topologyKey: topology.kubernetes.io/zone\n           whenUnsatisfiable: ScheduleAnyway\n           labelSelector:\n             matchLabels:\n               app.kubernetes.io/name: example-web\n   ---\n   apiVersion: v1\n   kind: Service\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     selector:\n       app.kubernetes.io/name: example-web\n     ports:\n     - name: http\n       port: 80\n       targetPort: http\n     - name: metrics\n       port: 9090\n       targetPort: metrics\n   ```"
+        },
+        {
+          "ordinal": 9,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "sections": [
+            1
+          ],
+          "code": [
+            [
+              2,
+              8,
+              8
+            ],
+            [
+              3,
+              1,
+              1
+            ]
+          ],
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   ---\n   apiVersion: policy/v1\n   kind: PodDisruptionBudget\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     minAvailable: 2\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ---\n   apiVersion: autoscaling/v2\n   kind: HorizontalPodAutoscaler\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     scaleTargetRef:\n       apiVersion: apps/v1\n       kind: Deployment\n       name: example-web\n     minReplicas: 3\n     maxReplicas: 12\n     metrics:\n     - type: Resource\n       resource:\n         name: cpu\n         target:\n           type: Utilization\n           averageUtilization: 70\n     - type: Resource\n       resource:\n         name: memory\n         target:\n           type: Utilization\n           averageUtilization: 80\n     behavior:\n       scaleDown:\n         stabilizationWindowSeconds: 300\n         policies:\n         - type: Pods\n           value: 1\n           periodSeconds: 60\n       scaleUp:\n         stabilizationWindowSeconds: 0\n         policies:\n         - type: Percent\n           value: 100\n           periodSeconds: 30\n   ```\n4. Watch the rollout finish:\n\n   ```shell\n   kubectl rollout status deployment/example-web -n example-web --watch\n   ```"
+        }
+      ],
+      "sections": [
+        {
+          "ordinal": 0,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Meaning"
+          ],
+          "content": "A new version of the example web application has not become available within the expected\ntime after a rollout started."
+        },
+        {
+          "ordinal": 1,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "content": "1. Check the rollout and the pods it created:\n\n   ```console\n   $ kubectl rollout status deployment/example-web -n example-web --timeout=60s\n   Waiting for deployment \"example-web\" rollout to finish: 1 of 3 updated replicas are available...\n   error: timed out waiting for the condition\n   $ kubectl get pods -n example-web -l app.kubernetes.io/name=example-web\n   NAME                           READY   STATUS             RESTARTS\n   example-web-6c9f8d7b5d-abcde   0/1     CrashLoopBackOff   4\n   example-web-7f6d5c4b3a-fghij   1/1     Running            0\n   ```\n\n2. Write the settings the new version expects, then restart it:\n\n   ```bash\n   kubectl create configmap example-web-settings \\\n     --namespace example-web \\\n     --from-literal=LOG_LEVEL=info \\\n     --dry-run=client -o yaml | kubectl apply -f -\n   cat <<'EOF' > example-web-patch.yaml\n   spec:\n     template:\n       metadata:\n         annotations:\n           example.io/restarted-by: runbook\n   EOF\n   kubectl patch deployment example-web -n example-web --patch-file example-web-patch.yaml\n   ```\n\n3. If the pods still fail, apply the full set of resources the application needs. Each document\n   below is one resource:\n\n   ```yaml\n   apiVersion: v1\n   kind: Namespace\n   metadata:\n     name: example-web\n     labels:\n       app.kubernetes.io/part-of: example-platform\n   ---\n   apiVersion: v1\n   kind: ConfigMap\n   metadata:\n     name: example-web-scripts\n     namespace: example-web\n   data:\n     # Run by the readiness probe; it must stay a single script.\n     ready.sh: |\n       #!/bin/sh\n       set -eu\n       test -f /var/run/example-web/started\n       wget -q -O /dev/null http://localhost:8080/healthz\n       wget -q -O /dev/null http://localhost:8080/ready\n     drain.sh: |\n       #!/bin/sh\n       set -eu\n       touch /var/run/example-web/draining\n       sleep 15\n   ---\n   apiVersion: apps/v1\n   kind: Deployment\n   metadata:\n     name: example-web\n     namespace: example-web\n     labels:\n       app.kubernetes.io/name: example-web\n       app.kubernetes.io/part-of: example-platform\n   spec:\n     replicas: 3\n     revisionHistoryLimit: 5\n     strategy:\n       type: RollingUpdate\n       rollingUpdate:\n         maxSurge: 1\n         maxUnavailable: 0\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n     template:\n       metadata:\n         labels:\n           app.kubernetes.io/name: example-web\n           app.kubernetes.io/part-of: example-platform\n       spec:\n         serviceAccountName: example-web\n         terminationGracePeriodSeconds: 30\n         securityContext:\n           runAsNonRoot: true\n           seccompProfile:\n             type: RuntimeDefault\n         containers:\n         - name: web\n           image: registry.example.io/example/web:2.4.1\n           imagePullPolicy: IfNotPresent\n           ports:\n           - name: http\n             containerPort: 8080\n           - name: metrics\n             containerPort: 9090\n           envFrom:\n           - configMapRef:\n               name: example-web-settings\n           resources:\n             requests:\n               cpu: 250m\n               memory: 256Mi\n             limits:\n               cpu: \"1\"\n               memory: 512Mi\n           readinessProbe:\n             exec:\n               command: [\"/bin/sh\", \"/scripts/ready.sh\"]\n             initialDelaySeconds: 5\n             periodSeconds: 10\n           livenessProbe:\n             httpGet:\n               path: /healthz\n               port: http\n             initialDelaySeconds: 15\n             periodSeconds: 20\n           lifecycle:\n             preStop:\n               exec:\n                 command: [\"/bin/sh\", \"/scripts/drain.sh\"]\n           volumeMounts:\n           - name: scripts\n             mountPath: /scripts\n             readOnly: true\n           - name: run\n             mountPath: /var/run/example-web\n         volumes:\n         - name: scripts\n           configMap:\n             name: example-web-scripts\n             defaultMode: 365\n         - name: run\n           emptyDir: {}\n         affinity:\n           podAntiAffinity:\n             preferredDuringSchedulingIgnoredDuringExecution:\n             - weight: 100\n               podAffinityTerm:\n                 topologyKey: kubernetes.io/hostname\n                 labelSelector:\n                   matchLabels:\n                     app.kubernetes.io/name: example-web\n         topologySpreadConstraints:\n         - maxSkew: 1\n           topologyKey: topology.kubernetes.io/zone\n           whenUnsatisfiable: ScheduleAnyway\n           labelSelector:\n             matchLabels:\n               app.kubernetes.io/name: example-web\n   ---\n   apiVersion: v1\n   kind: Service\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     selector:\n       app.kubernetes.io/name: example-web\n     ports:\n     - name: http\n       port: 80\n       targetPort: http\n     - name: metrics\n       port: 9090\n       targetPort: metrics\n   ---\n   apiVersion: policy/v1\n   kind: PodDisruptionBudget\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     minAvailable: 2\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ---\n   apiVersion: autoscaling/v2\n   kind: HorizontalPodAutoscaler\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     scaleTargetRef:\n       apiVersion: apps/v1\n       kind: Deployment\n       name: example-web\n     minReplicas: 3\n     maxReplicas: 12\n     metrics:\n     - type: Resource\n       resource:\n         name: cpu\n         target:\n           type: Utilization\n           averageUtilization: 70\n     - type: Resource\n       resource:\n         name: memory\n         target:\n           type: Utilization\n           averageUtilization: 80\n     behavior:\n       scaleDown:\n         stabilizationWindowSeconds: 300\n         policies:\n         - type: Pods\n           value: 1\n           periodSeconds: 60\n       scaleUp:\n         stabilizationWindowSeconds: 0\n         policies:\n         - type: Percent\n           value: 100\n           periodSeconds: 30\n   ```\n\n4. Watch the rollout finish:\n\n   ```shell\n   kubectl rollout status deployment/example-web -n example-web --watch\n   ```"
+        }
+      ],
+      "code_units": [
+        {
+          "ordinal": 0,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "section": 1,
+          "steps": [],
+          "lead_in": "1. Check the rollout and the pods it created:",
+          "code": "   ```console\n   $ kubectl rollout status deployment/example-web -n example-web --timeout=60s\n   Waiting for deployment \"example-web\" rollout to finish: 1 of 3 updated replicas are available...\n   error: timed out waiting for the condition\n   $ kubectl get pods -n example-web -l app.kubernetes.io/name=example-web\n   NAME                           READY   STATUS             RESTARTS\n   example-web-6c9f8d7b5d-abcde   0/1     CrashLoopBackOff   4\n   example-web-7f6d5c4b3a-fghij   1/1     Running            0\n   ```",
+          "output": ""
+        },
+        {
+          "ordinal": 1,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "section": 1,
+          "steps": [],
+          "lead_in": "2. Write the settings the new version expects, then restart it:",
+          "code": "   ```bash\n   kubectl create configmap example-web-settings \\\n     --namespace example-web \\\n     --from-literal=LOG_LEVEL=info \\\n     --dry-run=client -o yaml | kubectl apply -f -\n   cat <<'EOF' > example-web-patch.yaml\n   spec:\n     template:\n       metadata:\n         annotations:\n           example.io/restarted-by: runbook\n   EOF\n   kubectl patch deployment example-web -n example-web --patch-file example-web-patch.yaml\n   ```",
+          "output": ""
+        },
+        {
+          "ordinal": 2,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "section": 1,
+          "steps": [],
+          "lead_in": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n   below is one resource:",
+          "code": "   ```yaml\n   apiVersion: v1\n   kind: Namespace\n   metadata:\n     name: example-web\n     labels:\n       app.kubernetes.io/part-of: example-platform\n   ---\n   apiVersion: v1\n   kind: ConfigMap\n   metadata:\n     name: example-web-scripts\n     namespace: example-web\n   data:\n     # Run by the readiness probe; it must stay a single script.\n     ready.sh: |\n       #!/bin/sh\n       set -eu\n       test -f /var/run/example-web/started\n       wget -q -O /dev/null http://localhost:8080/healthz\n       wget -q -O /dev/null http://localhost:8080/ready\n     drain.sh: |\n       #!/bin/sh\n       set -eu\n       touch /var/run/example-web/draining\n       sleep 15\n   ---\n   apiVersion: apps/v1\n   kind: Deployment\n   metadata:\n     name: example-web\n     namespace: example-web\n     labels:\n       app.kubernetes.io/name: example-web\n       app.kubernetes.io/part-of: example-platform\n   spec:\n     replicas: 3\n     revisionHistoryLimit: 5\n     strategy:\n       type: RollingUpdate\n       rollingUpdate:\n         maxSurge: 1\n         maxUnavailable: 0\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n     template:\n       metadata:\n         labels:\n           app.kubernetes.io/name: example-web\n           app.kubernetes.io/part-of: example-platform\n       spec:\n         serviceAccountName: example-web\n         terminationGracePeriodSeconds: 30\n         securityContext:\n           runAsNonRoot: true\n           seccompProfile:\n             type: RuntimeDefault\n         containers:\n         - name: web\n           image: registry.example.io/example/web:2.4.1\n           imagePullPolicy: IfNotPresent\n           ports:\n           - name: http\n             containerPort: 8080\n           - name: metrics\n             containerPort: 9090\n           envFrom:\n           - configMapRef:\n               name: example-web-settings\n           resources:\n             requests:\n               cpu: 250m\n               memory: 256Mi\n             limits:\n               cpu: \"1\"\n               memory: 512Mi\n           readinessProbe:\n             exec:\n               command: [\"/bin/sh\", \"/scripts/ready.sh\"]\n             initialDelaySeconds: 5\n             periodSeconds: 10\n           livenessProbe:\n             httpGet:\n               path: /healthz\n               port: http\n             initialDelaySeconds: 15\n             periodSeconds: 20\n           lifecycle:\n             preStop:\n               exec:\n                 command: [\"/bin/sh\", \"/scripts/drain.sh\"]\n           volumeMounts:\n           - name: scripts\n             mountPath: /scripts\n             readOnly: true\n           - name: run\n             mountPath: /var/run/example-web\n         volumes:\n         - name: scripts\n           configMap:\n             name: example-web-scripts\n             defaultMode: 365\n         - name: run\n           emptyDir: {}\n         affinity:\n           podAntiAffinity:\n             preferredDuringSchedulingIgnoredDuringExecution:\n             - weight: 100\n               podAffinityTerm:\n                 topologyKey: kubernetes.io/hostname\n                 labelSelector:\n                   matchLabels:\n                     app.kubernetes.io/name: example-web\n         topologySpreadConstraints:\n         - maxSkew: 1\n           topologyKey: topology.kubernetes.io/zone\n           whenUnsatisfiable: ScheduleAnyway\n           labelSelector:\n             matchLabels:\n               app.kubernetes.io/name: example-web\n   ---\n   apiVersion: v1\n   kind: Service\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     selector:\n       app.kubernetes.io/name: example-web\n     ports:\n     - name: http\n       port: 80\n       targetPort: http\n     - name: metrics\n       port: 9090\n       targetPort: metrics\n   ---\n   apiVersion: policy/v1\n   kind: PodDisruptionBudget\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     minAvailable: 2\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ---\n   apiVersion: autoscaling/v2\n   kind: HorizontalPodAutoscaler\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     scaleTargetRef:\n       apiVersion: apps/v1\n       kind: Deployment\n       name: example-web\n     minReplicas: 3\n     maxReplicas: 12\n     metrics:\n     - type: Resource\n       resource:\n         name: cpu\n         target:\n           type: Utilization\n           averageUtilization: 70\n     - type: Resource\n       resource:\n         name: memory\n         target:\n           type: Utilization\n           averageUtilization: 80\n     behavior:\n       scaleDown:\n         stabilizationWindowSeconds: 300\n         policies:\n         - type: Pods\n           value: 1\n           periodSeconds: 60\n       scaleUp:\n         stabilizationWindowSeconds: 0\n         policies:\n         - type: Percent\n           value: 100\n           periodSeconds: 30\n   ```",
+          "output": ""
+        },
+        {
+          "ordinal": 3,
+          "heading_path": [
+            "Example Web Rollout Stuck",
+            "Mitigation"
+          ],
+          "section": 1,
+          "steps": [],
+          "lead_in": "4. Watch the rollout finish:",
+          "code": "   ```shell\n   kubectl rollout status deployment/example-web -n example-web --watch\n   ```",
+          "output": ""
+        }
+      ]
+    },
     "long-procedure.md": {
       "chunks": [
         {
@@ -314,7 +570,7 @@
               1
             ]
           ],
-          "content": "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the\n\n   Then apply it:\n\n   - On the command line:\n\n     ```shell\n     kubectl apply -f example-operator.yaml\n     ```\n\n   - In the console, open the resource, paste it into the YAML view and save it. The console\n     checks the resource against its schema before saving, and shows any field it refuses.\n4. Wait until every pod of the operator runs on an infrastructure node:\n\n   ```shell\n   kubectl get pods -n example-operator -o wide --watch\n   ```"
+          "content": "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the\n   infrastructure nodes and the workloads it manages stay on the workers:\n\n   Then apply it:\n\n   - On the command line:\n\n     ```shell\n     kubectl apply -f example-operator.yaml\n     ```\n\n   - In the console, open the resource, paste it into the YAML view and save it. The console\n     checks the resource against its schema before saving, and shows any field it refuses.\n4. Wait until every pod of the operator runs on an infrastructure node:\n\n   ```shell\n   kubectl get pods -n example-operator -o wide --watch\n   ```"
         }
       ],
       "sections": [
@@ -388,7 +644,7 @@
           ],
           "section": 2,
           "steps": [
-            "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the"
+            "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the\n   infrastructure nodes and the workloads it manages stay on the workers:"
           ],
           "lead_in": "   - On the command line:",
           "code": "     ```shell\n     kubectl apply -f example-operator.yaml\n     ```",
