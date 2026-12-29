@@ -34,6 +34,12 @@ A source the fetcher refuses for good (a wrong licence, a hash that does not mat
 as knowledge.refused in a transaction of its own, then the error is raised again. An error that
 may pass (a timeout, a rate limit) records nothing: the task tries again, and one entry per
 attempt would only be noise.
+
+A database error is raised as IngestError, temporary or not by its SQLSTATE (core/db_errors.py):
+an outage is tried again later, anything else fails at once. The message names the error's type
+and SQLSTATE only, never the database's words, which may quote data. Nothing is half written:
+the transaction is rolled back whole, and the run is safe to repeat. A refusal that cannot be
+recorded because the database is down is tried again, so that it is recorded, not lost.
 """
 
 import uuid
@@ -50,6 +56,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remitops.audit.log import append
+from remitops.core.db_errors import sqlstate, temporary
 from remitops.knowledge.github import Fetched, FetchedFile, FetchError, Limits, fetch_source
 from remitops.knowledge.preparation import (
     Links,
@@ -250,18 +257,33 @@ async def ingest(
         fetched = await fetch_source(source, http, limits or Limits())
     except FetchError as error:
         if not error.temporary:
-            async with engine.begin() as connection:
-                await append(
-                    connection,
-                    "knowledge.refused",
-                    None,
-                    source=source.name,
-                    commit=source.commit,
-                    reason=str(error),
-                )
+            try:
+                async with engine.begin() as connection:
+                    await append(
+                        connection,
+                        "knowledge.refused",
+                        None,
+                        source=source.name,
+                        commit=source.commit,
+                        reason=str(error),
+                    )
+            except DBAPIError as failed:
+                raise _database_error(source, failed) from failed
         raise
-    async with engine.begin() as connection:
-        return await write(connection, fetched, preparer, lock_timeout_ms=lock_timeout_ms)
+    try:
+        async with engine.begin() as connection:
+            return await write(connection, fetched, preparer, lock_timeout_ms=lock_timeout_ms)
+    except DBAPIError as error:
+        raise _database_error(source, error) from error
+
+
+def _database_error(source: Source, error: DBAPIError) -> IngestError:
+    # The type and the code only: the database's message may quote a row or a name.
+    found = type(error.orig).__name__ if error.orig is not None else type(error).__name__
+    return IngestError(
+        f"{source.name}: the database failed ({found}, SQLSTATE {sqlstate(error) or 'none'})",
+        temporary=temporary(error),
+    )
 
 
 async def write(
