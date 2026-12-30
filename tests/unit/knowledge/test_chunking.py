@@ -65,7 +65,7 @@ def test_limits_that_cannot_work_are_refused(changes: dict[str, float]) -> None:
 
 
 def test_the_version_is_recorded_as_a_string() -> None:
-    assert CHUNKER_VERSION == "4"
+    assert CHUNKER_VERSION == "5"
 
 
 def test_the_embedded_text_is_the_heading_path_then_the_content() -> None:
@@ -248,6 +248,67 @@ def test_sections_are_not_merged_past_the_target() -> None:
         "aaaa",
         "bbbb",
         "cccc",
+    ]
+
+
+# --- Lists as the document spaces them (version 5) --------------------------------------------
+
+
+def one_chunk(body: str) -> str:
+    """The content of the single chunk a short document makes."""
+    (chunk,) = chunk_document("r.md", f"# R\n\n{body}", limits=NO_MERGE)
+    return chunk.content
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Intro.\n\n- first item\n\n- second item\n\n- third item\n\nAfter.",
+        "1. First step.\n\n2. Second step.\n\n3. Third step.",
+    ],
+    ids=["bullets", "numbered"],
+)
+def test_a_loose_list_keeps_the_blank_line_between_its_items(body: str) -> None:
+    # Joined by single newlines it would be a tight list, which Markdown renders differently.
+    assert one_chunk(body) == body
+
+
+def test_a_tight_list_is_still_joined_by_single_newlines() -> None:
+    body = "Intro.\n\n- first item\n- second item\n- third item\n\nAfter."
+
+    assert one_chunk(body) == body
+
+
+def test_each_gap_in_a_list_is_kept_as_written() -> None:
+    body = "- first item\n- second item\n\n- third item\n- fourth item"
+
+    assert one_chunk(body) == body
+
+
+def test_two_lists_in_a_row_are_still_apart() -> None:
+    body = "- a bullet\n- another bullet\n\n1. a step\n2. another step"
+
+    assert one_chunk(body) == body
+
+
+def test_a_loose_list_of_steps_with_sub_steps_keeps_every_gap() -> None:
+    body = (
+        "1. First step.\n\n   - check the pods\n\n   - check the nodes\n\n"
+        "2. Second step.\n\n   Then restart it.\n\n3. Third step."
+    )
+
+    assert one_chunk(body) == body
+
+
+def test_a_loose_list_split_over_chunks_keeps_its_gaps_within_each() -> None:
+    # The path and blank line take 11 characters. Two items of 14 and the blank line between
+    # them make 41, the target; a third does not fit.
+    doc = "# R\n\n## Steps\n\n- First item 1\n\n- First item 2\n\n- First item 3\n"
+    limits = ChunkLimits(target_tokens=41, merge_below_tokens=0)
+
+    assert contents(chunk_document("r.md", doc, limits=limits, count=len)) == [
+        "- First item 1\n\n- First item 2",
+        "- First item 3",
     ]
 
 

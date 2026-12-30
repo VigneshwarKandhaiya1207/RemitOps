@@ -1,5 +1,5 @@
 {
-  "version": "4",
+  "version": "5",
   "documents": {
     "alert-runbook.md": {
       "chunks": [
@@ -272,7 +272,7 @@
               1
             ]
           ],
-          "content": "1. Check the rollout and the pods it created:\n\n   ```console\n   $ kubectl rollout status deployment/example-web -n example-web --timeout=60s\n   Waiting for deployment \"example-web\" rollout to finish: 1 of 3 updated replicas are available...\n   error: timed out waiting for the condition\n   $ kubectl get pods -n example-web -l app.kubernetes.io/name=example-web\n   NAME                           READY   STATUS             RESTARTS\n   example-web-6c9f8d7b5d-abcde   0/1     CrashLoopBackOff   4\n   example-web-7f6d5c4b3a-fghij   1/1     Running            0\n   ```\n2. Write the settings the new version expects, then restart it:\n\n   ```bash\n   kubectl create configmap example-web-settings \\\n     --namespace example-web \\\n     --from-literal=LOG_LEVEL=info \\\n     --dry-run=client -o yaml | kubectl apply -f -\n   cat <<'EOF' > example-web-patch.yaml\n   spec:\n     template:\n       metadata:\n         annotations:\n           example.io/restarted-by: runbook\n   EOF\n   kubectl patch deployment example-web -n example-web --patch-file example-web-patch.yaml\n   ```"
+          "content": "1. Check the rollout and the pods it created:\n\n   ```console\n   $ kubectl rollout status deployment/example-web -n example-web --timeout=60s\n   Waiting for deployment \"example-web\" rollout to finish: 1 of 3 updated replicas are available...\n   error: timed out waiting for the condition\n   $ kubectl get pods -n example-web -l app.kubernetes.io/name=example-web\n   NAME                           READY   STATUS             RESTARTS\n   example-web-6c9f8d7b5d-abcde   0/1     CrashLoopBackOff   4\n   example-web-7f6d5c4b3a-fghij   1/1     Running            0\n   ```\n\n2. Write the settings the new version expects, then restart it:\n\n   ```bash\n   kubectl create configmap example-web-settings \\\n     --namespace example-web \\\n     --from-literal=LOG_LEVEL=info \\\n     --dry-run=client -o yaml | kubectl apply -f -\n   cat <<'EOF' > example-web-patch.yaml\n   spec:\n     template:\n       metadata:\n         annotations:\n           example.io/restarted-by: runbook\n   EOF\n   kubectl patch deployment example-web -n example-web --patch-file example-web-patch.yaml\n   ```"
         },
         {
           "ordinal": 2,
@@ -421,7 +421,7 @@
               1
             ]
           ],
-          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   ---\n   apiVersion: policy/v1\n   kind: PodDisruptionBudget\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     minAvailable: 2\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ---\n   apiVersion: autoscaling/v2\n   kind: HorizontalPodAutoscaler\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     scaleTargetRef:\n       apiVersion: apps/v1\n       kind: Deployment\n       name: example-web\n     minReplicas: 3\n     maxReplicas: 12\n     metrics:\n     - type: Resource\n       resource:\n         name: cpu\n         target:\n           type: Utilization\n           averageUtilization: 70\n     - type: Resource\n       resource:\n         name: memory\n         target:\n           type: Utilization\n           averageUtilization: 80\n     behavior:\n       scaleDown:\n         stabilizationWindowSeconds: 300\n         policies:\n         - type: Pods\n           value: 1\n           periodSeconds: 60\n       scaleUp:\n         stabilizationWindowSeconds: 0\n         policies:\n         - type: Percent\n           value: 100\n           periodSeconds: 30\n   ```\n4. Watch the rollout finish:\n\n   ```shell\n   kubectl rollout status deployment/example-web -n example-web --watch\n   ```"
+          "content": "3. If the pods still fail, apply the full set of resources the application needs. Each document\n\n   ```yaml\n   ---\n   apiVersion: policy/v1\n   kind: PodDisruptionBudget\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     minAvailable: 2\n     selector:\n       matchLabels:\n         app.kubernetes.io/name: example-web\n   ---\n   apiVersion: autoscaling/v2\n   kind: HorizontalPodAutoscaler\n   metadata:\n     name: example-web\n     namespace: example-web\n   spec:\n     scaleTargetRef:\n       apiVersion: apps/v1\n       kind: Deployment\n       name: example-web\n     minReplicas: 3\n     maxReplicas: 12\n     metrics:\n     - type: Resource\n       resource:\n         name: cpu\n         target:\n           type: Utilization\n           averageUtilization: 70\n     - type: Resource\n       resource:\n         name: memory\n         target:\n           type: Utilization\n           averageUtilization: 80\n     behavior:\n       scaleDown:\n         stabilizationWindowSeconds: 300\n         policies:\n         - type: Pods\n           value: 1\n           periodSeconds: 60\n       scaleUp:\n         stabilizationWindowSeconds: 0\n         policies:\n         - type: Percent\n           value: 100\n           periodSeconds: 30\n   ```\n\n4. Watch the rollout finish:\n\n   ```shell\n   kubectl rollout status deployment/example-web -n example-web --watch\n   ```"
         }
       ],
       "sections": [
@@ -529,7 +529,7 @@
               1
             ]
           ],
-          "content": "1. Label the infrastructure nodes:\n\n   ```shell\n   kubectl label node infra-a node-role.kubernetes.io/infra=\"\"\n   ```\n2. Check that every infrastructure node carries the label before going on."
+          "content": "1. Label the infrastructure nodes:\n\n   ```shell\n   kubectl label node infra-a node-role.kubernetes.io/infra=\"\"\n   ```\n\n2. Check that every infrastructure node carries the label before going on."
         },
         {
           "ordinal": 2,
@@ -570,7 +570,7 @@
               1
             ]
           ],
-          "content": "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the\n   infrastructure nodes and the workloads it manages stay on the workers:\n\n   Then apply it:\n\n   - On the command line:\n\n     ```shell\n     kubectl apply -f example-operator.yaml\n     ```\n\n   - In the console, open the resource, paste it into the YAML view and save it. The console\n     checks the resource against its schema before saving, and shows any field it refuses.\n4. Wait until every pod of the operator runs on an infrastructure node:\n\n   ```shell\n   kubectl get pods -n example-operator -o wide --watch\n   ```"
+          "content": "3. Set the node placement on the operator's resource, so that its own pods are scheduled on the\n   infrastructure nodes and the workloads it manages stay on the workers:\n\n   Then apply it:\n\n   - On the command line:\n\n     ```shell\n     kubectl apply -f example-operator.yaml\n     ```\n\n   - In the console, open the resource, paste it into the YAML view and save it. The console\n     checks the resource against its schema before saving, and shows any field it refuses.\n\n4. Wait until every pod of the operator runs on an infrastructure node:\n\n   ```shell\n   kubectl get pods -n example-operator -o wide --watch\n   ```"
         }
       ],
       "sections": [
@@ -833,7 +833,7 @@
               1
             ]
           ],
-          "content": "1. Create a pod for the example:\n\n   ```shell\n   kubectl run ephemeral-demo --image=registry.k8s.io/pause:3.1 --restart=Never\n   ```\n2. Add a debugging container and attach to it:\n\n   ```shell\n   kubectl debug -it ephemeral-demo --image=busybox:1.28 --target=ephemeral-demo\n   ```\n3. Delete the pod when you are done."
+          "content": "1. Create a pod for the example:\n\n   ```shell\n   kubectl run ephemeral-demo --image=registry.k8s.io/pause:3.1 --restart=Never\n   ```\n\n2. Add a debugging container and attach to it:\n\n   ```shell\n   kubectl debug -it ephemeral-demo --image=busybox:1.28 --target=ephemeral-demo\n   ```\n\n3. Delete the pod when you are done."
         }
       ],
       "sections": [
