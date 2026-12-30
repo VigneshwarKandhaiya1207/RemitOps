@@ -454,3 +454,45 @@ def test_an_embedding_run_has_a_budget(env: pytest.MonkeyPatch) -> None:
     env.setenv("REMITOPS_EMBEDDINGS__MAX_TEXTS_PER_RUN", "0")
     with pytest.raises(ValidationError, match="max_texts_per_run"):
         load()
+
+
+# --- Retrieval (S2-8a) -------------------------------------------------------------------------
+
+
+def test_retrieval_fuses_both_lists_with_equal_weights_by_default(env: pytest.MonkeyPatch) -> None:
+    retrieval = load().retrieval
+
+    assert (retrieval.top_k, retrieval.k_candidates, retrieval.rrf_k) == (8, 50, 60)
+    assert (retrieval.weight_vector, retrieval.weight_text) == (1.0, 1.0)
+    assert retrieval.statement_timeout_ms == 3000
+
+
+def test_each_lists_weight_is_a_setting(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_RETRIEVAL__WEIGHT_VECTOR", "0.7")
+    env.setenv("REMITOPS_RETRIEVAL__WEIGHT_TEXT", "0")
+
+    retrieval = load().retrieval
+
+    assert (retrieval.weight_vector, retrieval.weight_text) == (0.7, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("variables", "problem"),
+    [
+        ({"WEIGHT_VECTOR": "0", "WEIGHT_TEXT": "0"}, "weight"),
+        ({"WEIGHT_TEXT": "-1"}, "weight_text"),
+        ({"TOP_K": "0"}, "top_k"),
+        ({"TOP_K": "20", "K_CANDIDATES": "10"}, "k_candidates"),
+        ({"RRF_K": "0"}, "rrf_k"),
+        ({"STATEMENT_TIMEOUT_MS": "0"}, "statement_timeout_ms"),
+    ],
+    ids=["no-list", "negative-weight", "no-results", "fewer-candidates", "rrf-k", "no-timeout"],
+)
+def test_retrieval_settings_that_cannot_rank_are_refused(
+    env: pytest.MonkeyPatch, variables: dict[str, str], problem: str
+) -> None:
+    for name, value in variables.items():
+        env.setenv(f"REMITOPS_RETRIEVAL__{name}", value)
+
+    with pytest.raises(ValidationError, match=problem):
+        load()

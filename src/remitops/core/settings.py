@@ -178,6 +178,28 @@ class EmbeddingSettings(_Group):
         return self.openai_api_key
 
 
+class RetrievalSettings(_Group):
+    """Hybrid search (S2-8a, RAG-5): the nearest vectors and the best full-text matches, each
+    ranked, then fused by weighted reciprocal rank fusion. A chunk scores the sum, over the lists
+    it is in, of the list's weight divided by rrf_k plus its rank there."""
+
+    top_k: int = Field(default=8, ge=1, le=50)  # results returned
+    k_candidates: int = Field(default=50, ge=1, le=1000)  # taken from each list before fusion
+    rrf_k: int = Field(default=60, ge=1)
+    # Equal by default; set from evaluation results. A list weighted 0 is not searched at all.
+    weight_vector: float = Field(default=1.0, ge=0, le=10)
+    weight_text: float = Field(default=1.0, ge=0, le=10)
+    statement_timeout_ms: int = Field(default=3000, ge=1, le=60_000)
+
+    @model_validator(mode="after")
+    def _can_rank(self) -> Self:
+        if self.weight_vector == 0 and self.weight_text == 0:
+            raise ValueError("retrieval.weight_vector and weight_text cannot both be 0")
+        if self.k_candidates < self.top_k:
+            raise ValueError("retrieval.k_candidates must be at least retrieval.top_k")
+        return self
+
+
 class GraphSettings(_Group):
     uri: str
     user: str = "neo4j"
@@ -303,6 +325,7 @@ class Settings(BaseSettings):
     workers: WorkerSettings = Field(default_factory=WorkerSettings)
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     # Only processes that sign users in (the API) are given the session key and the client secret.
     session: SessionSettings | None = None
     oidc: OidcSettings | None = None
