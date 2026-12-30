@@ -5,10 +5,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from structlog.testing import capture_logs
 
 from remitops.api import health
 from remitops.api.app import create_app
-from remitops.core.settings import OidcSettings, SessionSettings, Settings
+from remitops.core.settings import EmbeddingSettings, OidcSettings, SessionSettings, Settings
 from remitops.harness.policy_file import PolicyError, load_policy
 
 SESSION = SessionSettings(
@@ -69,3 +70,36 @@ def test_the_api_refuses_to_start_with_an_invalid_policy(
 
     with pytest.raises(PolicyError):
         create_app(settings.model_copy(update={"policy_path": path}), checks={})
+
+
+# --- The key that embeds questions (S2-8b) -----------------------------------------------------
+
+
+def warnings_at_start(settings: Settings) -> list[dict[str, object]]:
+    app = create_app(settings, checks={})
+    with capture_logs() as logs, TestClient(app):
+        pass
+    return [entry for entry in logs if entry["event"] == "embedding key not set"]
+
+
+def test_without_the_openai_key_the_api_starts_and_warns_naming_it(settings: Settings) -> None:
+    # It still starts, as the bulk worker does; only searches fail. The warning makes that
+    # visible at once in the API's log, not at the first search.
+    [warning] = warnings_at_start(settings)
+
+    assert warning["log_level"] == "warning"
+    assert warning["variable"] == "REMITOPS_EMBEDDINGS__OPENAI_API_KEY"
+
+
+@pytest.mark.parametrize(
+    "embeddings",
+    [
+        EmbeddingSettings(openai_api_key=SecretStr("sk-unit-test-only")),  # gitleaks:allow
+        EmbeddingSettings(provider="tei", model="nomic-ai/nomic-embed-text-v1.5", dimensions=768),
+    ],
+    ids=["key-set", "local-model"],
+)
+def test_with_the_key_or_a_local_model_there_is_no_warning(
+    settings: Settings, embeddings: EmbeddingSettings
+) -> None:
+    assert warnings_at_start(settings.model_copy(update={"embeddings": embeddings})) == []

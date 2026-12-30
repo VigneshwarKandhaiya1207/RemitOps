@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 
 import httpx2
+import structlog
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
@@ -34,6 +35,8 @@ from remitops.core.telemetry import build_tracer_provider, drop_query_string
 from remitops.harness.policy_file import load_policy
 from remitops.harness.redaction import load_redactor
 from remitops.knowledge.searcher import QueryProviders, Searcher
+
+log = structlog.get_logger(__name__)
 
 
 def create_app(
@@ -66,6 +69,13 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         resources: Resources | None = None
         http: httpx2.AsyncClient | None = None
+        if settings.embeddings.provider == "openai" and settings.embeddings.openai_api_key is None:
+            # The API still starts, as the bulk worker does; every search fails until it is set.
+            log.warning(
+                "embedding key not set",
+                variable="REMITOPS_EMBEDDINGS__OPENAI_API_KEY",
+                effect="runbook search answers 503",
+            )
         if checks is None:
             resources = Resources.open(settings)
             app.state.checks = resources.checks()

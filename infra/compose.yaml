@@ -192,7 +192,8 @@ services:
       REMITOPS_OIDC__REDIRECT_URI: https://remitops.localhost/auth/callback
       # The API embeds each question with the active model (S2-8b): the same provider, model and
       # key as the bulk worker, which embeds the chunks. With OpenAI and no key, the API still
-      # starts and each search fails, naming the variable; a local model (tei) needs none.
+      # starts, warning in its log, and each search fails, naming the variable; a local model
+      # (tei) needs none.
       REMITOPS_EMBEDDINGS__OPENAI_API_KEY: ${REMITOPS_EMBEDDINGS__OPENAI_API_KEY:-}
       REMITOPS_EMBEDDINGS__PROVIDER: ${REMITOPS_EMBEDDINGS__PROVIDER:-openai}
       REMITOPS_EMBEDDINGS__MODEL: ${REMITOPS_EMBEDDINGS__MODEL:-text-embedding-3-small}
