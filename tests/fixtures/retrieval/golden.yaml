@@ -1,0 +1,68 @@
+# Golden questions for hybrid search (S2-8a), over the sample runbooks in tests/fixtures/runbooks.
+#
+# Each names the chunk that answers it, by file and ordinal (as in tests/fixtures/runbooks/
+# chunks.json), and the rank it must reach at worst: 1 when the question can only mean that
+# chunk, 3 when a neighbouring chunk of the same runbook may fairly rank above it.
+#
+# The questions are embedded once with the real model by record.py, next to this file, and the
+# vectors are committed in vectors.json, so the tests run offline. Changing a question, adding
+# one, or a chunker version that changes a chunk's text means recording again.
+
+model: text-embedding-3-small
+dimensions: 1536
+
+questions:
+  - question: A node stopped reporting its status and is marked unreachable. What does that mean?
+    file: alert-runbook.md
+    ordinal: 0
+    within: 1
+
+  - question: How do I read the kubelet logs of a node?
+    file: alert-runbook.md
+    ordinal: 2
+    within: 3
+
+  - question: How do I approve a pending kubelet certificate?
+    file: alert-runbook.md
+    ordinal: 3
+    within: 1
+
+  - question: Why is my pod stuck in Pending and never scheduled?
+    file: hugo-page.md
+    ordinal: 0
+    within: 3
+
+  - question: Prometheus says a scrape target is down and its metrics are missing
+    file: operator-runbook.md
+    ordinal: 0
+    within: 1
+
+  - question: Who do I page if the owning team does not acknowledge?
+    file: no-headings.md
+    ordinal: 1
+    within: 1
+
+  - question: How do I debug a pod with an ephemeral container?
+    file: task-page.md
+    ordinal: 2
+    within: 1
+
+  - question: Where do I find the logs of a crashing container?
+    file: task-page.md
+    ordinal: 1
+    within: 3
+
+  - question: How do I move the operator's pods onto the infrastructure nodes?
+    # The step that sets the node placement, applies it and waits for the pods to move; the
+    # first part of the same step (ordinal 2, with its YAML) may fairly rank above it. Ordinal 1,
+    # labelling the nodes, is a preparation, not the move.
+    file: long-procedure.md
+    ordinal: 3
+    within: 3
+
+  - question: The new version of the web application never became available after the rollout
+    # The Meaning restates the symptom; the first Mitigation step (check the rollout and its
+    # pods) answers it as fairly, and may rank above it.
+    file: large-manifest.md
+    ordinal: 0
+    within: 3
