@@ -18,7 +18,7 @@ B = "b" * 64
 
 
 def file(path: str, content_hash: str = A) -> FetchedFile:
-    return FetchedFile(path, f"# {path}\n", content_hash, path)
+    return FetchedFile(path, f"# {path}\n", content_hash, path, blob_sha="1" * 40)
 
 
 # --- What changed ------------------------------------------------------------------------------
@@ -53,6 +53,17 @@ def test_a_renamed_file_is_a_removal_and_an_addition() -> None:
     plan = compare([file("runbooks/new.md")], {"runbooks/old.md": A})
 
     assert plan == Plan(added=(file("runbooks/new.md"),), removed=("runbooks/old.md",))
+
+
+def test_a_file_not_downloaded_is_unchanged_never_removed() -> None:
+    # Its blob hash matched the stored one, so the fetcher left it out (ADR-0005, decision 3).
+    stored = {"runbooks/a.md": A, "runbooks/b.md": A, "runbooks/gone.md": A}
+
+    plan = compare([file("runbooks/a.md")], stored, not_downloaded=["runbooks/b.md"])
+
+    assert plan.unchanged == ("runbooks/a.md", "runbooks/b.md")
+    assert plan.removed == ("runbooks/gone.md",)
+    assert (plan.added, plan.changed) == ((), ())
 
 
 def test_every_list_is_in_path_order() -> None:

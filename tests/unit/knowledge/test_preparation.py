@@ -38,7 +38,9 @@ ARROW = " \u203a "  # the heading path's separator
 
 
 def fetched(text: str, path: str = "runbooks/page.md", content_hash: str = "0" * 64) -> FetchedFile:
-    return FetchedFile(path, text, content_hash, title="the fetcher's title, from the raw text")
+    return FetchedFile(
+        path, text, content_hash, title="the fetcher's title, from the raw text", blob_sha="1" * 40
+    )
 
 
 # --- Keys: what a document's chunks were made with ---------------------------------------------

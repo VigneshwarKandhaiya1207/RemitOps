@@ -12,12 +12,17 @@
 
 A source that cannot be trusted whole is refused whole (FetchError). A single odd file is
 skipped and counted. FetchError.temporary says whether trying again later may help.
+
+The caller may name files it already holds, by path and blob hash (`known`). A file whose tree
+entry has the same hash is not downloaded: it is listed in Fetched.not_downloaded instead
+(ADR-0005, decision 3). The licence file is always downloaded and checked, and the limits count
+every file in the tree, downloaded or not.
 """
 
 import hashlib
 import re
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -78,6 +83,7 @@ class FetchedFile:
     text: str
     content_hash: str  # SHA-256 of the bytes, as documents.content_hash stores it
     title: str
+    blob_sha: str  # the Git blob hash in the tree, which the bytes were checked against
 
 
 @dataclass(frozen=True)
@@ -85,9 +91,20 @@ class Fetched:
     source: Source
     files: tuple[FetchedFile, ...]
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> how many files
+    # Files the caller holds with the same blob hash: path -> blob hash. Not downloaded.
+    not_downloaded: dict[str, str] = field(default_factory=dict)
+    downloaded: int = 0  # Markdown files read from GitHub, kept or skipped after reading
 
 
-async def fetch_source(source: Source, http: httpx2.AsyncClient, limits: Limits) -> Fetched:
+async def fetch_source(
+    source: Source,
+    http: httpx2.AsyncClient,
+    limits: Limits,
+    *,
+    known: Mapping[str, str] | None = None,
+) -> Fetched:
+    """The source's Markdown files at its commit, except those `known` holds unchanged."""
+    known = known or {}
     root = await _tree(http, source, source.commit)
     if source.licence is not None:  # a company's own runbooks have none
         await _check_licence(http, source, root)
@@ -109,22 +126,28 @@ async def fetch_source(source: Source, http: httpx2.AsyncClient, limits: Limits)
 
     files: list[FetchedFile] = []
     skipped: Counter[str] = Counter()
+    not_downloaded: dict[str, str] = {}
+    downloaded = 0
     for entry in markdown:
         relative = str(entry["path"])
         reason = _reason_to_skip(entry, relative, limits)
         if reason is not None:
             skipped[reason] += 1
             continue
-        path = f"{source.folder}/{relative}"
-        data = await _blob(http, source, path, str(entry["sha"]), int(entry["size"]))
+        path, blob_sha = f"{source.folder}/{relative}", str(entry["sha"])
+        if known.get(path) == blob_sha:
+            not_downloaded[path] = blob_sha
+            continue
+        data = await _blob(http, source, path, blob_sha, int(entry["size"]))
+        downloaded += 1
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             skipped["not_utf8"] += 1
             continue
         content_hash = hashlib.sha256(data).hexdigest()
-        files.append(FetchedFile(path, text, content_hash, title_of(path, text)))
-    return Fetched(source, tuple(files), dict(skipped))
+        files.append(FetchedFile(path, text, content_hash, title_of(path, text), blob_sha))
+    return Fetched(source, tuple(files), dict(skipped), not_downloaded, downloaded)
 
 
 def body_of(text: str) -> str:

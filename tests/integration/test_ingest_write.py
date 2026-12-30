@@ -41,7 +41,7 @@ from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.sources import Source
 from remitops.workers.ingest import can_connect
 from tests.integration.conftest import INGEST_PASSWORD, MIGRATOR_PASSWORD, url_for
-from tests.unit.knowledge.fake_github import RAW, FakeGitHub
+from tests.unit.knowledge.fake_github import API, RAW, FakeGitHub, git_blob_hash
 
 pytestmark = pytest.mark.integration
 
@@ -176,6 +176,7 @@ async def test_the_first_run_writes_each_file_with_the_registrys_owner_and_reade
         changed=0,
         removed=0,
         unchanged=0,
+        downloaded=2,
         skipped={},
         rechunked=0,
         sections={"added": 2, "kept": 0, "removed": 0},
@@ -203,6 +204,7 @@ async def test_the_audit_entry_records_the_counts_and_nothing_from_the_files(
                 "changed": 0,
                 "removed": 0,
                 "unchanged": 0,
+                "downloaded": 2,  # the Latin-1 file was downloaded, then skipped
                 "skipped": {"not_utf8": 1},
                 "rechunked": 0,
                 "sections": {"added": 1, "kept": 0, "removed": 0},
@@ -629,7 +631,8 @@ def links(admin: Conn, path: str = PATH) -> tuple[set[Any], set[Any]]:
 
 
 def prepared(text: bytes, preparer: Preparer = EACH_STEP) -> Prepared:
-    return preparer.prepare(FetchedFile(PATH, text.decode(), "0" * 64, title=""))
+    file = FetchedFile(PATH, text.decode(), "0" * 64, title="", blob_sha="1" * 40)
+    return preparer.prepare(file)
 
 
 async def test_sections_code_units_and_links_are_stored_as_prepared(
@@ -833,25 +836,44 @@ async def test_a_refused_privilege_fails_at_once(admin: Conn, engine: AsyncEngin
     assert audit(admin) == []
 
 
+def database_down_once_fetching(engine: AsyncEngine, fake: FakeGitHub) -> None:
+    """Every connection fails from the moment the fetcher asks GitHub for the tree on: the
+    database went down after the run read the stored blob hashes."""
+    down = False
+    trees = f"{API}/repos/{REPOSITORY}/git/trees/"
+
+    def fetching(request: httpx2.Request) -> httpx2.Response:
+        nonlocal down
+        down = True
+        del fake.replies[trees]  # once
+        return fake.handle(request)
+
+    fake.replies[trees] = fetching
+
+    @sqlalchemy.event.listens_for(engine.sync_engine, "do_connect")
+    def connect(*_: Any) -> None:
+        if down:
+            raise psycopg.OperationalError("connection failed")
+
+
 async def test_a_refusal_that_cannot_be_recorded_is_tried_again(
-    admin: Conn, registered: BootstrapSettings
+    admin: Conn, engine: AsyncEngine
 ) -> None:
-    # The fetcher refuses the source for good, but the database is down: the refusal must still
-    # be recorded, so the run is tried again rather than failed without a trace.
+    # The fetcher refuses the source for good, but the database went down after the run read
+    # the stored hashes: the refusal must still be recorded, so the run is tried again rather
+    # than failed without a trace.
+    no_markdown = github({"runbooks/notes.txt": b"no Markdown\n"})
+    database_down_once_fetching(engine, no_markdown)
+
     with pytest.raises(IngestError) as failed:
-        no_markdown = github({"runbooks/notes.txt": b"no Markdown\n"})
-        await run_at(ingest_url(registered, port=1), no_markdown)
+        await run(engine, no_markdown)
 
     assert failed.value.temporary is True
     assert isinstance(failed.value.__cause__, DBAPIError)
-    # The database's error was raised while recording the refusal, so the refusal is still in
-    # the chain, below the errors SQLAlchemy and psycopg add.
-    chain: list[BaseException] = []
-    link: BaseException | None = failed.value
-    while link is not None:
-        chain.append(link)
-        link = link.__cause__ or link.__context__
-    assert any(isinstance(error, FetchError) for error in chain), chain
+    # Said in the error, not left to the exception chain: an error raised inside SQLAlchemy's
+    # greenlets loses the FetchError it was raised under.
+    assert str(failed.value).endswith("while recording that the fetcher refused the source")
+    assert no_markdown.requested()[0].startswith(f"{API}/")  # the fetch ran, then was refused
     assert audit(admin) == []
 
 
@@ -864,3 +886,119 @@ def test_the_queue_command_checks_the_ingest_login_first(
     registered: BootstrapSettings, password: str, port: int, expected: bool
 ) -> None:
     assert can_connect(ingest_url(registered, password, port)) is expected
+
+
+# --- Unchanged files are not downloaded (S2-6d) -----------------------------------------------
+
+
+def downloads(fake: FakeGitHub) -> list[str]:
+    """The Markdown files read from GitHub, by path."""
+    prefix = f"{RAW}/{REPOSITORY}/{COMMIT}/"
+    return sorted(u.removeprefix(prefix) for u in fake.requested() if u.endswith(".md"))
+
+
+def blob_shas(admin: Conn) -> dict[str, str | None]:
+    rows = admin.execute("SELECT path, git_blob_sha FROM remitops.documents").fetchall()
+    return dict(rows)
+
+
+async def test_each_document_stores_its_files_blob_hash(admin: Conn, engine: AsyncEngine) -> None:
+    await run(engine, checkout())
+
+    assert blob_shas(admin) == {
+        PATH: git_blob_hash(CHECKOUT),
+        "runbooks/scale.md": git_blob_hash(SCALE),
+    }
+
+
+async def test_a_second_run_downloads_no_file_and_writes_no_row(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    await run(engine, checkout(STEPS), preparer=EACH_STEP)
+    before = versions(admin)
+    fake = checkout(STEPS)
+
+    summary = await run(engine, fake, preparer=EACH_STEP)
+
+    assert downloads(fake) == []
+    assert versions(admin) == before
+    assert (summary.unchanged, summary.downloaded, summary.rechunked) == (2, 0, 0)
+
+
+async def test_editing_one_file_downloads_only_that_file(admin: Conn, engine: AsyncEngine) -> None:
+    await run(engine, checkout(STEPS), preparer=EACH_STEP)
+    fake = checkout(WATCHED)
+
+    summary = await run(engine, fake, preparer=EACH_STEP)
+
+    assert downloads(fake) == [PATH]
+    assert (summary.changed, summary.unchanged, summary.downloaded) == (1, 1, 1)
+    assert blob_shas(admin)[PATH] == git_blob_hash(WATCHED)
+
+
+async def test_new_keys_download_every_file_again(admin: Conn, engine: AsyncEngine) -> None:
+    # A document made with other keys must be chunked again, so its text is needed.
+    await run(engine, checkout(), preparer=EACH_SECTION)
+    fake = checkout()
+
+    summary = await run(engine, fake, preparer=PREPARER)
+
+    assert downloads(fake) == [PATH, "runbooks/scale.md"]
+    assert (summary.rechunked, summary.downloaded) == (2, 2)
+
+
+async def test_a_document_without_a_blob_hash_gets_one_without_a_new_version(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    # As every document stored before migration 0012: downloaded once more, then never again.
+    await run(engine, checkout())
+    admin.execute("UPDATE remitops.documents SET git_blob_sha = NULL")
+    before = documents(admin)
+
+    first = await run(engine, checkout())
+    fake = checkout()
+    second = await run(engine, fake)
+
+    assert (first.downloaded, first.unchanged, first.changed) == (2, 2, 0)
+    assert blob_shas(admin) == {
+        PATH: git_blob_hash(CHECKOUT),
+        "runbooks/scale.md": git_blob_hash(SCALE),
+    }
+    for path, row in documents(admin).items():
+        assert row[4] == before[path][4] == 1  # the same version: the runbook did not change
+    assert first.chunks == {"added": 0, "kept": 0, "removed": 0}  # not chunked again
+    assert (second.downloaded, downloads(fake)) == (0, [])
+
+
+async def test_a_file_changed_between_reading_and_writing_is_tried_again(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    # Another run stores scale.md with another blob while this one fetches. This run did not
+    # download it, so it cannot know the file: it stores nothing, and its retry downloads it.
+    await run(engine, checkout())
+    fake = checkout()
+    trees = f"{API}/repos/{REPOSITORY}/git/trees/"
+
+    def meanwhile(request: httpx2.Request) -> httpx2.Response:
+        admin.execute(
+            "UPDATE remitops.documents SET git_blob_sha = %s WHERE path = 'runbooks/scale.md'",
+            ("f" * 40,),
+        )
+        del fake.replies[trees]  # once
+        return fake.handle(request)
+
+    fake.replies[trees] = meanwhile
+    before = versions(admin)
+
+    with pytest.raises(IngestError) as failed:
+        await run(engine, fake)
+
+    assert failed.value.temporary is True
+    scale = str(documents(admin)["runbooks/scale.md"][0])  # changed by the other run only
+    unchanged = {key: version for key, version in versions(admin).items() if key != scale}
+    assert unchanged == {key: version for key, version in before.items() if key != scale}
+    retry = checkout()
+    summary = await run(engine, retry)
+    assert downloads(retry) == ["runbooks/scale.md"]
+    assert (summary.unchanged, summary.downloaded) == (2, 1)
+    assert blob_shas(admin)["runbooks/scale.md"] == git_blob_hash(SCALE)
