@@ -155,6 +155,38 @@ def test_only_the_bulk_worker_and_setup_hold_the_ingestion_credentials() -> None
     assert "environment" not in observability()["flower"]
 
 
+# --- Who may call the embedding provider ------------------------------------------------------
+
+
+EMBEDDING_MODEL = (
+    "REMITOPS_EMBEDDINGS__PROVIDER",
+    "REMITOPS_EMBEDDINGS__MODEL",
+    "REMITOPS_EMBEDDINGS__DIMENSIONS",
+)
+
+
+def test_only_the_api_and_the_bulk_worker_hold_the_embedding_key() -> None:
+    # The bulk worker embeds chunks (S2-7b); the API embeds each question (S2-8b). A third holder
+    # needs a change here.
+    holders = {
+        name for name in services() if "REMITOPS_EMBEDDINGS__OPENAI_API_KEY" in environment(name)
+    }
+
+    assert holders == {"api", "worker-bulk"}
+    assert "environment" not in observability()["flower"]
+
+
+def test_the_api_and_the_bulk_worker_are_configured_for_the_same_embedding_model() -> None:
+    # The API embeds questions with the registry's active model; the configured one tells it
+    # which provider and key to use, and is what the bulk worker fills.
+    api, bulk = environment("api"), environment("worker-bulk")
+
+    assert {name: api[name] for name in EMBEDDING_MODEL} == {
+        name: bulk[name] for name in EMBEDDING_MODEL
+    }
+    assert api["REMITOPS_EMBEDDINGS__OPENAI_API_KEY"] == bulk["REMITOPS_EMBEDDINGS__OPENAI_API_KEY"]
+
+
 def test_the_bulk_worker_connects_as_the_ingestion_role() -> None:
     url = environment("worker-bulk")["REMITOPS_DB__INGEST_URL"]
 

@@ -124,7 +124,7 @@ async def call(question: str, capabilities: frozenset[str]) -> Any:
         USER,
         question,
         capabilities=capabilities,
-        provider=Unused(),  # type: ignore[arg-type]
+        provider_for=Unused(),  # type: ignore[arg-type]
         provider_kind="openai",
         redactor=Unused(),  # type: ignore[arg-type]
         settings=RetrievalSettings(),

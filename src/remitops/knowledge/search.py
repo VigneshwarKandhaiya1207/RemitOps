@@ -1,7 +1,10 @@
 """Hybrid search under row-level security (S2-8a, RAG-5).
 
-    result = await search(app_engine, user, question, capabilities=..., provider=...,
+    result = await search(app_engine, user, question, capabilities=..., provider_for=...,
                           provider_kind="openai", redactor=..., settings=RetrievalSettings())
+
+provider_for gives the provider for a registered model: the API's QueryProviders (searcher.py)
+opens one per model, so a switch takes effect at the next search.
 
 The engine connects as remitops_app. Every database read runs in as_user(), so Postgres filters
 each row by the user's teams, roles and capabilities before the code sees it (S2-3):
@@ -9,10 +12,11 @@ each row by the user's teams, roles and capabilities before the code sees it (S2
 1. Nothing is read or sent without runbook.read, or for a blank question.
 2. The question is redacted, as runbooks are before storage: no secret or personal data reaches
    the embedding provider, and the redacted text is what full text searches.
-3. In a first transaction: the registry's active model. The provider must serve exactly it
-   (provider, model, revision, dimensions), or the search is refused before anything is sent:
-   a question embedded by one model cannot be compared with another's vectors.
-4. With no transaction open, the question is embedded once, as a query.
+3. In a first transaction: the registry's active model. The provider given for it must serve
+   exactly it (provider, model, revision, dimensions), or the search is refused before anything
+   is sent: a question embedded by one model cannot be compared with another's vectors.
+4. With no transaction open, the question is embedded once, as a query. A provider that fails
+   fails the search, saying whether asking again may work.
 5. In a second transaction: the active model is read again (a switch meanwhile is refused as
    temporary: ask again), then one statement takes the nearest vectors from the active model's
    table and the best full-text matches from chunks.tsv, k_candidates from each, both under
@@ -32,7 +36,7 @@ The log line `search` holds counts and the model, never the question.
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -47,7 +51,7 @@ from remitops.core.db_errors import sqlstate, temporary
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.harness.redaction import Redactor
 from remitops.knowledge.embed import RegisteredModel
-from remitops.knowledge.embeddings import EmbeddingProvider
+from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
 from remitops.knowledge.vector_tables import checked
 
 READ = "runbook.read"
@@ -201,7 +205,7 @@ async def search(
     question: str,
     *,
     capabilities: AbstractSet[str],
-    provider: EmbeddingProvider,
+    provider_for: Callable[[RegisteredModel], Awaitable[EmbeddingProvider]],
     provider_kind: str,
     redactor: Redactor,
     settings: RetrievalSettings,
@@ -228,9 +232,16 @@ async def search(
 
     vector: str | None = None
     if settings.weight_vector > 0:
+        provider = await provider_for(active)
         _check_serves(active, provider_kind, provider)
         # No transaction is open here: the model call holds no connection.
-        [embedded] = await provider.embed([words], "query")
+        try:
+            [embedded] = await provider.embed([words], "query")
+        except EmbeddingError as error:
+            # The provider's message is ours (embeddings.py): it never quotes the question.
+            raise SearchError(
+                f"the embedding provider failed: {error}", temporary=error.temporary
+            ) from error
         if embedded is None:
             raise SearchError("the question is too long for the active model")
         vector = "[" + ",".join(repr(value) for value in embedded) + "]"
