@@ -8,7 +8,7 @@ from pydantic import SecretStr
 
 from remitops.api import health
 from remitops.api.app import create_app
-from remitops.core.settings import EmbeddingSettings, OidcSettings, SessionSettings, Settings
+from remitops.core.settings import OidcSettings, SessionSettings, Settings
 from remitops.harness.policy_file import PolicyError, load_policy
 
 SESSION = SessionSettings(
@@ -20,8 +20,6 @@ OIDC = OidcSettings(
     client_secret=SecretStr("unit-test-only"),
     redirect_uri="https://remitops.localhost/auth/callback",
 )
-# The API embeds every question (S2-8b). Nothing is sent with it here.
-EMBEDDINGS = EmbeddingSettings(openai_api_key=SecretStr("sk-unit-test-only"))  # gitleaks:allow
 
 
 @pytest.mark.parametrize(
@@ -41,24 +39,13 @@ def test_the_api_refuses_to_start_without_sign_in_settings(
         create_app(settings.model_copy(update=configured))
 
 
-def test_the_api_refuses_to_start_without_the_key_that_embeds_questions(
-    settings: Settings,
-) -> None:
-    # Failing at the first search instead would leave a running API that cannot search.
-    configured = settings.model_copy(update={"session": SESSION, "oidc": OIDC})
-
-    with pytest.raises(RuntimeError, match="REMITOPS_EMBEDDINGS__OPENAI_API_KEY is not set"):
-        create_app(configured)
-
-
 def test_a_configured_api_starts_and_serves_logins_even_while_keycloak_is_down(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real clients, opened from the settings. Keycloak being down must not stop the API: people
     # who are already signed in can keep working.
     monkeypatch.setattr(health, "WARM_UP_TIMEOUT_SECONDS", 0.05)
-    configured = {"session": SESSION, "oidc": OIDC, "embeddings": EMBEDDINGS}
-    app = create_app(settings.model_copy(update=configured))
+    app = create_app(settings.model_copy(update={"session": SESSION, "oidc": OIDC}))
 
     with TestClient(app) as client:
         response = client.get("/auth/login")

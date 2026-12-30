@@ -129,3 +129,17 @@ async def test_a_provider_that_cannot_be_opened_fails_the_search_and_is_tried_ag
 
     assert raised.value.temporary is temporary
     assert len(opener.opened) == 2
+
+
+async def test_without_the_openai_key_a_search_fails_naming_it_and_nothing_is_opened(
+    opener: Opener,
+) -> None:
+    # The API starts without it, as the bulk worker does; every search fails until it is set.
+    async with httpx2.AsyncClient() as http:
+        providers = QueryProviders(EmbeddingSettings(provider="openai"), http, opener=opener)
+
+        with pytest.raises(SearchError, match="REMITOPS_EMBEDDINGS__OPENAI_API_KEY") as raised:
+            await providers(SMALL)
+
+    assert raised.value.temporary is False
+    assert opener.opened == []

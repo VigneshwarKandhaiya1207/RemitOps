@@ -56,8 +56,6 @@ def create_app(
         # Fail now, naming the variable, rather than at the first login.
         settings.require_session()
         settings.require_oidc()
-        if settings.embeddings.provider == "openai":
-            settings.embeddings.require_openai_key()  # every question is embedded (S2-8b)
     # An invalid policy stops the start: not running is safer than running with other rules.
     policy = load_policy(settings.policy_path)
     configure_logging(settings.log_level)

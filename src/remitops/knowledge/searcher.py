@@ -8,7 +8,9 @@ QueryProviders opens the provider for a registered model the first time that mod
 to that model with the configured provider's address and key (query_settings), and keeps it. A
 switch of the active model therefore takes effect at the next search, with no restart; a switch
 back reuses what is open; and no provider is opened per question. An active model of another
-provider than the configured one is refused: its address and key are not configured here.
+provider than the configured one is refused: its address and key are not configured here. So is
+OpenAI without its key: the process still starts, as the bulk worker does, and each search fails,
+naming the variable.
 """
 
 import asyncio
@@ -57,6 +59,10 @@ class QueryProviders:
         if provider is not None:
             return provider
         settings = query_settings(active, self._embeddings)  # refuses another provider
+        if settings.provider == "openai" and settings.openai_api_key is None:
+            raise SearchError(
+                "REMITOPS_EMBEDDINGS__OPENAI_API_KEY is not set: questions cannot be embedded"
+            )
         async with self._lock:
             provider = self._open.get(key)
             if provider is None:
