@@ -344,3 +344,96 @@ def test_chunk_limits_that_cannot_work_are_refused(
 
     with pytest.raises(ValidationError):
         load()
+
+
+# --- Embeddings (ADR-0008, ADR-0009) ----------------------------------------------------------
+
+
+def test_openai_embeddings_are_the_default(env: pytest.MonkeyPatch) -> None:
+    embeddings = load().embeddings
+
+    assert (embeddings.provider, embeddings.model, embeddings.dimensions) == (
+        "openai",
+        "text-embedding-3-small",
+        1536,
+    )
+    assert (embeddings.tei_url, embeddings.batch_size) == ("http://tei:80", 16)
+    assert (embeddings.revision, embeddings.openai_api_key) == (None, None)
+
+
+def test_the_openai_key_is_needed_only_to_embed(env: pytest.MonkeyPatch) -> None:
+    # Processes that never embed (the API today) start without it, as without the ingest URL.
+    embeddings = load().embeddings
+
+    with pytest.raises(RuntimeError, match="REMITOPS_EMBEDDINGS__OPENAI_API_KEY is not set"):
+        embeddings.require_openai_key()
+
+
+def test_the_local_model_comes_from_the_environment(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_EMBEDDINGS__PROVIDER", "tei")
+    env.setenv("REMITOPS_EMBEDDINGS__MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    env.setenv("REMITOPS_EMBEDDINGS__DIMENSIONS", "768")
+
+    embeddings = load().embeddings
+
+    assert (embeddings.provider, embeddings.model, embeddings.dimensions) == (
+        "tei",
+        "nomic-ai/nomic-embed-text-v1.5",
+        768,
+    )
+
+
+def test_openai_embeddings_come_from_the_environment(env: pytest.MonkeyPatch) -> None:
+    env.setenv("REMITOPS_EMBEDDINGS__PROVIDER", "openai")
+    env.setenv("REMITOPS_EMBEDDINGS__MODEL", "text-embedding-3-small")
+    env.setenv("REMITOPS_EMBEDDINGS__DIMENSIONS", "1536")
+    env.setenv("REMITOPS_EMBEDDINGS__OPENAI_API_KEY", "sk-local-only")
+
+    embeddings = load().embeddings
+
+    assert embeddings.provider == "openai"
+    assert "sk-local-only" not in repr(embeddings)
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem"),
+    [
+        (
+            {"PROVIDER": "openai", "MODEL": "text-embedding-ada-002", "OPENAI_API_KEY": "sk-x"},
+            "text-embedding-3",
+        ),
+        (
+            {
+                "PROVIDER": "openai",
+                "MODEL": "text-embedding-3-small",
+                "DIMENSIONS": "2000",
+                "OPENAI_API_KEY": "sk-x",
+            },
+            "1536",
+        ),
+        ({"DIMENSIONS": "2001"}, "2000"),
+        ({"DIMENSIONS": "0"}, "dimensions"),
+        ({"TEI_URL": "ftp://tei"}, "http"),
+        ({"BATCH_SIZE": "0"}, "batch_size"),
+        ({"BATCH_SIZE": "33"}, "batch_size"),
+        ({"PROVIDER": "elsewhere"}, "provider"),
+    ],
+    ids=[
+        "older-openai-model",
+        "more-than-the-model-has",
+        "over-the-hnsw-limit",
+        "no-dimensions",
+        "not-http",
+        "empty-batch",
+        "batch-over-32",
+        "unknown-provider",
+    ],
+)
+def test_embedding_settings_that_cannot_work_are_refused(
+    env: pytest.MonkeyPatch, changes: dict[str, str], problem: str
+) -> None:
+    for name, value in changes.items():
+        env.setenv(f"REMITOPS_EMBEDDINGS__{name}", value)
+
+    with pytest.raises(ValidationError, match=problem):
+        load()
