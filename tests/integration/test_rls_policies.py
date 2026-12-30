@@ -3,8 +3,8 @@
 A user reads a document when an access entry names one of their teams, one of their roles or
 them, and when the policy lets them read runbooks at all: Postgres is told what effective() allows,
 so an admin who also holds another role reads nothing, as in the code. A chunk, a section, a code
-unit and a link between them are readable when their document is. Of the access entries, a user
-sees only those that name them.
+unit, a link between them and a chunk's embedding are readable when their document is. Of the
+access entries, a user sees only those that name them.
 
 The demo users are the realm's, with their roles and teams. What each may read is written out in
 full, never computed the way the rules compute it.
@@ -31,6 +31,7 @@ pytestmark = pytest.mark.integration
 POLICY = load_policy(Path(__file__).resolve().parents[2] / "policy" / "policy.yaml").policy
 TIMEOUT_MS = 15_000
 HASH = "b" * 64
+VECTORS = "remitops.embeddings_text_embedding_3_small"  # the active model's table (0013)
 
 
 def user(name: str, roles: set[str], teams: set[str]) -> Principal:
@@ -128,6 +129,11 @@ async def engine(
             " (document_id, chunk_id, code_unit_id, part, parts) VALUES (%s, %s, %s, 1, 1)",
             (document[0], chunk[0], unit[0]),
         )
+        admin.execute(
+            f"INSERT INTO {VECTORS} (document_id, chunk_id, embedding)"  # noqa: S608
+            " VALUES (%s, %s, array_fill(0.01, ARRAY[1536])::extensions.vector)",
+            (document[0], chunk[0]),
+        )
     engine = create_async_engine(url_for(migrated, APP_ROLE, APP_PASSWORD))
     yield engine
     await engine.dispose()
@@ -180,6 +186,8 @@ PARTS = {
         " UNION ALL SELECT document_id::text FROM remitops.chunk_code_units",
         None,
     ),
+    # A chunk's embedding, read alone: one per document here.
+    "embeddings": (f"SELECT document_id::text FROM {VECTORS}", None),  # noqa: S608
 }
 
 
@@ -192,7 +200,7 @@ async def test_each_demo_user_reads_exactly_the_sections_code_and_links_of_their
 
     found = await titles(engine, USERS[name], query)
 
-    if shape is None:  # two links per document, both naming it
+    if shape is None:  # rows read alone, each naming its document by ID
         ids = await titles(engine, USERS[name], "SELECT id::text FROM remitops.documents")
         assert found == ids and len(ids) == len(READS[name])
     else:
@@ -253,6 +261,10 @@ async def test_a_user_sees_only_the_access_entries_that_name_them(engine: AsyncE
         "INSERT INTO remitops.chunk_sections (document_id, chunk_id, section_id)"
         " SELECT c.document_id, c.id, s.id FROM remitops.chunks c, remitops.sections s",
         "DELETE FROM remitops.chunk_code_units",
+        f"INSERT INTO {VECTORS} (document_id, chunk_id, embedding)"  # noqa: S608
+        " SELECT document_id, id, array_fill(0.5, ARRAY[1536])::extensions.vector"
+        " FROM remitops.chunks",
+        f"DELETE FROM {VECTORS}",  # noqa: S608
     ],
     ids=[
         "add-a-chunk",
@@ -265,6 +277,8 @@ async def test_a_user_sees_only_the_access_entries_that_name_them(engine: AsyncE
         "delete-code",
         "add-a-link",
         "remove-a-link",
+        "plant-an-embedding",
+        "remove-embeddings",
     ],
 )
 async def test_the_application_cannot_change_what_it_may_read(

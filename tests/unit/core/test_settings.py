@@ -369,6 +369,14 @@ def test_the_openai_key_is_needed_only_to_embed(env: pytest.MonkeyPatch) -> None
         embeddings.require_openai_key()
 
 
+def test_an_empty_openai_key_is_no_key(env: pytest.MonkeyPatch) -> None:
+    # As Compose passes it when .env does not set it.
+    env.setenv("REMITOPS_EMBEDDINGS__OPENAI_API_KEY", "")
+
+    with pytest.raises(RuntimeError, match="REMITOPS_EMBEDDINGS__OPENAI_API_KEY is not set"):
+        load().embeddings.require_openai_key()
+
+
 def test_the_local_model_comes_from_the_environment(env: pytest.MonkeyPatch) -> None:
     env.setenv("REMITOPS_EMBEDDINGS__PROVIDER", "tei")
     env.setenv("REMITOPS_EMBEDDINGS__MODEL", "nomic-ai/nomic-embed-text-v1.5")
@@ -436,4 +444,13 @@ def test_embedding_settings_that_cannot_work_are_refused(
         env.setenv(f"REMITOPS_EMBEDDINGS__{name}", value)
 
     with pytest.raises(ValidationError, match=problem):
+        load()
+
+
+def test_an_embedding_run_has_a_budget(env: pytest.MonkeyPatch) -> None:
+    # Checked before any text is sent: a bug or a huge source cannot run up a bill.
+    assert load().embeddings.max_texts_per_run == 5000
+
+    env.setenv("REMITOPS_EMBEDDINGS__MAX_TEXTS_PER_RUN", "0")
+    with pytest.raises(ValidationError, match="max_texts_per_run"):
         load()

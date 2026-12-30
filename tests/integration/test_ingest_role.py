@@ -57,6 +57,11 @@ PLATFORM_ONLY = Source.model_validate(
     }
 )
 
+# The embedding registry, which only the migrator writes, and the active model's vectors, which
+# ingestion adds and removes but never rewrites (migration 0013).
+EMBEDDING_REGISTRY = "embedding_models"
+VECTORS = "embeddings_text_embedding_3_small"
+
 # What ingestion updates, and nothing else (migrations 0010 to 0012).
 UPDATABLE = [
     ("chunks", "ordinal"),
@@ -153,7 +158,7 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
     columns = admin.execute(
         "SELECT table_name, column_name, privilege_type FROM information_schema.column_privileges"
         " WHERE grantee = %s AND table_name <> ALL (%s) ORDER BY 1, 2, 3",
-        (INGEST_ROLE, [*TABLES, "source_readers"]),
+        (INGEST_ROLE, [*TABLES, "source_readers", EMBEDDING_REGISTRY, VECTORS]),
     ).fetchall()
     # A table-wide grant shows on every column too, so only UPDATE is read here: it must be
     # granted column by column.
@@ -167,6 +172,8 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
         "sources": "SELECT",
         "source_readers": "SELECT",
         **{table: "DELETE,INSERT,SELECT" for table in WITH_CONTENT},
+        EMBEDDING_REGISTRY: "SELECT",
+        VECTORS: "DELETE,INSERT,SELECT",
     }
     assert updatable == UPDATABLE
     # Adding audit entries, and only the columns a writer may choose (migration 0008).
@@ -415,8 +422,21 @@ def test_an_access_entry_is_only_added_or_removed_never_updated(
         "INSERT INTO remitops.source_readers (source_id, grantee_type, grantee)"
         " SELECT id, 'team', 'payments' FROM remitops.sources",
         "DELETE FROM remitops.source_readers",
+        "INSERT INTO remitops.embedding_models (provider, model, dimensions, table_name)"
+        " VALUES ('openai', 'text-embedding-3-large', 1024, 'embeddings_large')",
+        "UPDATE remitops.embedding_models SET is_active = false",
+        "DELETE FROM remitops.embedding_models",
     ],
-    ids=["add-source", "change-source", "remove-source", "add-reader", "remove-reader"],
+    ids=[
+        "add-source",
+        "change-source",
+        "remove-source",
+        "add-reader",
+        "remove-reader",
+        "register-a-model",
+        "switch-models",
+        "remove-a-model",
+    ],
 )
 def test_ingestion_cannot_change_the_registry(ingest: Conn, statement: str) -> None:
     with pytest.raises(InsufficientPrivilege):
