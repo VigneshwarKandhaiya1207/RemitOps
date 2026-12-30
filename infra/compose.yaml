@@ -233,6 +233,41 @@ services:
       setup: { condition: service_completed_successfully }
       redis-core: { condition: service_healthy }
 
+  # The local embedding model (ADR-0008), optional (ADR-0009): Hugging Face's Text Embeddings
+  # Inference on CPU, serving nomic-embed-text-v1.5 at a pinned revision. Started only with
+  # `--profile local-embeddings`, and with REMITOPS_EMBEDDINGS__PROVIDER=tei. The model (~550 MB)
+  # is downloaded once into the tei volume. Truncation is off: an input over the limit is refused.
+  tei:
+    profiles: ["local-embeddings"]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f
+    # Pooling is stated: when the model's pooling file fails to download, the server falls back
+    # to CLS pooling, logs a warning and serves wrong vectors. The provider checks it too.
+    # On CPU the start-up warm-up embeds a batch as large as max-batch-tokens allows, at the
+    # model's full 8,192 tokens, and attention's memory grows with the square of the length: the
+    # default (16,384) filled 6.6 GB, and at 8,192, the least it may be with truncation off, it
+    # was killed at a 3 GB limit. mem_limit keeps it from taking more than a machine can spare.
+    command: ["--model-id=nomic-ai/nomic-embed-text-v1.5",
+              "--revision=e9b6763023c676ca8431644204f50c2b100d9aab", "--pooling=mean",
+              "--max-batch-tokens=8192", "--tokenization-workers=2"]
+    environment:
+      AUTO_TRUNCATE: "false"
+    mem_limit: 8g
+    ports: ["127.0.0.1:8081:80"]
+    volumes: [tei:/data]
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/80 &&
+          printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          head -n 1 <&3 | grep -q ' 200 '
+      interval: 10s
+      # The first start downloads the model (~550 MB) and warms it up: allow 15 minutes.
+      start_period: 900s
+      retries: 6
+
   # Runs once: issues the local CA and the edge's certificate into the tls volume (keys stay
   # there), and exports the CA certificate to infra/tls/export. Keeps what is still valid.
   certs:
@@ -272,3 +307,4 @@ volumes:
   neo4j: {}
   keycloak-db: {}
   tls: {}
+  tei: {}

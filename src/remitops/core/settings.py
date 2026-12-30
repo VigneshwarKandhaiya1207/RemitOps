@@ -112,6 +112,64 @@ class KnowledgeSettings(_Group):
         return self
 
 
+# OpenAI's embedding models this code knows, with the dimensions each returns unless asked for
+# fewer. An older model (text-embedding-ada-002) cannot shorten its vectors, so it is not offered.
+OPENAI_EMBEDDING_MODELS = {"text-embedding-3-small": 1536, "text-embedding-3-large": 3072}
+# pgvector's HNSW index takes vectors of up to this many dimensions.
+HNSW_MAX_DIMENSIONS = 2000
+
+
+class EmbeddingSettings(_Group):
+    """Which model embeds chunks and questions (ADR-0008, ADR-0009). OpenAI is the default; the
+    local model (Text Embeddings Inference, the local-embeddings Compose profile) needs a
+    machine with memory to spare."""
+
+    provider: Literal["openai", "tei"] = "openai"
+    model: str = "text-embedding-3-small"
+    # The model's revision the local server must serve; unset, whichever it serves is recorded.
+    revision: str | None = None
+    dimensions: int = Field(default=1536, ge=1, le=HNSW_MAX_DIMENSIONS)
+    # Text Embeddings Inference, on the Compose network.
+    tei_url: str = "http://tei:80"
+    # Only processes that embed are given it, as the ingest URL; require_openai_key() asks.
+    openai_api_key: SecretStr | None = None
+    # Texts per request; a server's own lower limit wins. 32 keeps an OpenAI request of chunks at
+    # the longest input under its 300,000-token cap.
+    batch_size: int = Field(default=16, ge=1, le=32)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+
+    @field_validator("tei_url")
+    @classmethod
+    def _http_scheme(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("embeddings.tei_url must start with http:// or https://")
+        return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def _openai_model_and_key(self) -> Self:
+        if self.provider != "openai":
+            return self
+        native = OPENAI_EMBEDDING_MODELS.get(self.model)
+        if native is None:
+            raise ValueError(
+                "embeddings.model must be one of "
+                f"{', '.join(sorted(OPENAI_EMBEDDING_MODELS))} for OpenAI"
+            )
+        if self.dimensions > native:
+            raise ValueError(
+                f"embeddings.dimensions: {self.model} returns at most {native} dimensions"
+            )
+        return self
+
+    def require_openai_key(self) -> SecretStr:
+        """The OpenAI key, for code that embeds with OpenAI. Fails naming the variable."""
+        if self.openai_api_key is None:
+            raise RuntimeError(
+                "REMITOPS_EMBEDDINGS__OPENAI_API_KEY is not set: embedding with OpenAI needs it"
+            )
+        return self.openai_api_key
+
+
 class GraphSettings(_Group):
     uri: str
     user: str = "neo4j"
@@ -236,6 +294,7 @@ class Settings(BaseSettings):
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
     workers: WorkerSettings = Field(default_factory=WorkerSettings)
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
+    embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     # Only processes that sign users in (the API) are given the session key and the client secret.
     session: SessionSettings | None = None
     oidc: OidcSettings | None = None
