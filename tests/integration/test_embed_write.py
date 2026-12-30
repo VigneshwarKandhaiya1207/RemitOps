@@ -41,6 +41,9 @@ pytestmark = pytest.mark.integration
 __all__ = ["engine", "registered"]  # fixtures, used by name
 
 TABLE = "remitops.embeddings_text_embedding_3_small"
+# Registered by migration 0014, inactive: filled before a switch (S2-7c).
+LARGE_TABLE = "remitops.embeddings_text_embedding_3_large_1536"
+LARGE = {"model": "text-embedding-3-large", "dimensions": 1536}
 TOO_LONG = "TOO-LONG"  # a chunk holding this is refused by the provider as over its limit
 
 
@@ -85,10 +88,10 @@ async def embed(engine: AsyncEngine, provider: Provider, **options: Any) -> Embe
     return await embed_source(SOURCE.name, engine, provider, **options)
 
 
-def stored(admin: Conn) -> dict[str, tuple[str, list[float]]]:
+def stored(admin: Conn, table: str = TABLE) -> dict[str, tuple[str, list[float]]]:
     """Each vector by its chunk's ID: the row's version (xmin) and the vector."""
     rows = admin.execute(
-        f"SELECT chunk_id::text, xmin::text, embedding::text FROM {TABLE}"  # noqa: S608
+        f"SELECT chunk_id::text, xmin::text, embedding::text FROM {table}"  # noqa: S608
     ).fetchall()
     return {
         chunk: (xmin, [float(value) for value in values.strip("[]").split(",")])
@@ -127,7 +130,13 @@ async def test_every_chunk_gets_exactly_one_vector_of_its_hashed_text(
         assert vectors[chunk_id][1] == pytest.approx(vector(embedded_text, 1536), abs=1e-6)
     assert sent(provider) == sorted(t for t, _ in texts.values())
     assert summary == EmbedSummary(
-        SOURCE.name, "text-embedding-3-small", embedded=len(texts), too_long=0, already=0
+        SOURCE.name,
+        "text-embedding-3-small",
+        embedded=len(texts),
+        too_long=0,
+        already=0,
+        dimensions=1536,
+        active=True,
     )
 
 
@@ -154,11 +163,49 @@ async def test_the_run_is_audited_with_counts_only(admin: Conn, engine: AsyncEng
         {
             "source": SOURCE.name,
             "model": "text-embedding-3-small",
+            "dimensions": 1536,
+            "active": True,
             "embedded": summary.embedded,
             "too_long": 0,
             "already": 0,
         },
     )
+
+
+# --- Filling a model before a switch (S2-7c) ----------------------------------------------------
+
+
+async def test_an_inactive_registered_model_is_filled_in_its_own_table(
+    admin: Conn, engine: AsyncEngine
+) -> None:
+    await run(engine, checkout())
+    await embed(engine, Provider(admin))
+    active_before = stored(admin)
+    provider = Provider(admin, **LARGE)
+
+    summary = await embed(engine, provider)
+
+    assert stored(admin, LARGE_TABLE).keys() == chunk_texts(admin).keys()
+    assert stored(admin) == active_before  # the table search reads is left as it is
+    assert (summary.model, summary.dimensions, summary.active) == (
+        "text-embedding-3-large",
+        1536,
+        False,
+    )
+    assert summary.embedded == len(chunk_texts(admin))
+    assert audit(admin)[-1][2]["active"] is False
+
+
+async def test_each_models_table_is_filled_on_its_own(admin: Conn, engine: AsyncEngine) -> None:
+    # A vector in one model's table does not count for another's.
+    await run(engine, checkout())
+    await embed(engine, Provider(admin))
+    provider = Provider(admin, **LARGE)
+
+    summary = await embed(engine, provider)
+
+    assert (summary.embedded, summary.already) == (len(chunk_texts(admin)), 0)
+    assert sent(provider) == sorted(text for text, _ in chunk_texts(admin).values())
 
 
 # --- Only what has no vector is sent -----------------------------------------------------------
@@ -275,12 +322,12 @@ async def test_a_run_over_its_budget_is_refused_before_any_text_is_sent(
     ("changes", "kind"),
     [
         ({"dimensions": 768}, "openai"),
-        ({"model": "text-embedding-3-large"}, "openai"),
+        ({"model": "text-embedding-3-large", "dimensions": 3072}, "openai"),
         ({}, "tei"),
     ],
-    ids=["other-dimensions", "other-model", "other-provider"],
+    ids=["other-dimensions", "unregistered-model", "other-provider"],
 )
-async def test_a_provider_other_than_the_active_model_is_refused_before_any_text_is_sent(
+async def test_a_provider_the_registry_does_not_list_is_refused_before_any_text_is_sent(
     admin: Conn, engine: AsyncEngine, changes: dict[str, Any], kind: str
 ) -> None:
     await run(engine, checkout())
@@ -295,16 +342,24 @@ async def test_a_provider_other_than_the_active_model_is_refused_before_any_text
 # --- What the database refuses, whatever the code does ------------------------------------------
 
 
-def test_the_registry_names_the_active_model_and_its_table(
+def test_the_registry_names_each_model_its_table_and_the_active_one(
     admin: Conn, engine: AsyncEngine
 ) -> None:
     rows = admin.execute(
         "SELECT provider, model, revision, dimensions, table_name, is_active"
-        " FROM remitops.embedding_models"
+        " FROM remitops.embedding_models ORDER BY model"
     ).fetchall()
 
     assert rows == [
-        ("openai", "text-embedding-3-small", None, 1536, "embeddings_text_embedding_3_small", True)
+        (
+            "openai",
+            "text-embedding-3-large",
+            None,
+            1536,
+            "embeddings_text_embedding_3_large_1536",
+            False,
+        ),
+        ("openai", "text-embedding-3-small", None, 1536, "embeddings_text_embedding_3_small", True),
     ]
 
 

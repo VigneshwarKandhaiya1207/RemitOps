@@ -91,6 +91,8 @@ def embed_source_task(source_name: str) -> None:
         "source_embedded",
         source=summary.source_name,
         model=summary.model,
+        dimensions=summary.dimensions,
+        active=summary.active,
         embedded=summary.embedded,
         too_long=summary.too_long,
         already=summary.already,
