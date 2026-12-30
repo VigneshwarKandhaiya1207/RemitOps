@@ -13,11 +13,12 @@ from structlog.testing import capture_logs
 
 from remitops.core.logging import redact_secrets
 from remitops.core.settings import WorkerSettings
+from remitops.knowledge.embed import EmbedSummary
 from remitops.knowledge.ingest import Summary
 from remitops.workers import tasks
 from remitops.workers.app import RemitOpsTask, create_celery
 from remitops.workers.ingest import chosen, queue, queue_checked
-from remitops.workers.tasks import INGEST_SOURCE, register
+from remitops.workers.tasks import EMBED_SOURCE, INGEST_SOURCE, register
 from tests.unit.workers.test_task_limits import BROKER, Counter
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -29,6 +30,9 @@ def app() -> Celery:
     app = create_celery(BROKER, WorkerSettings())
     app.delivery_counter = Counter()
     register(app)
+    # A finished ingestion queues an embedding run; no broker runs here, so nothing is sent.
+    # The tests about queueing replace this with their own recorder.
+    app.send_task = lambda name, *args, **options: None  # type: ignore[method-assign]
     return app
 
 
@@ -96,6 +100,78 @@ def test_redaction_counts_survive_the_log_masking(
     ingested = next(log for log in logs if log["event"] == "source_ingested")
     masked = redact_secrets(None, "info", dict(ingested))
     assert masked["redacted"] == [["email", 3], ["github_token", 2], ["password", 1]]
+
+
+# --- Embedding after ingestion (S2-7b) ----------------------------------------------------------
+
+
+def test_the_embedding_task_runs_on_the_bulk_queue_within_the_limits(app: Celery) -> None:
+    # On bulk, whose worker alone holds the ingest role and the OpenAI key.
+    app.finalize()
+
+    assert EMBED_SOURCE == "knowledge.embed_source"
+    assert isinstance(app.tasks[EMBED_SOURCE], RemitOpsTask)
+    assert app.amqp.router.route({}, EMBED_SOURCE)["queue"].name == "bulk"
+
+
+def test_an_ingested_source_is_queued_for_embedding_by_its_name_only(
+    app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run(source_name: str) -> Summary:
+        return Summary(source_name, COMMIT, added=0, changed=0, removed=0, unchanged=5)
+
+    sent: list[tuple[str, Any]] = []
+    monkeypatch.setattr(tasks, "run", run)
+    monkeypatch.setattr(app, "send_task", lambda name, **options: sent.append((name, options)))
+
+    app.tasks[INGEST_SOURCE].apply(args=["openshift-runbooks"], throw=True)
+
+    # Even with nothing changed: chunks left without a vector by an earlier run get one.
+    assert sent == [(EMBED_SOURCE, {"args": ["openshift-runbooks"]})]
+
+
+def test_a_failed_ingestion_queues_no_embedding(
+    app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run(source_name: str) -> Summary:
+        raise RuntimeError("the run failed")
+
+    sent: list[str] = []
+    monkeypatch.setattr(tasks, "run", run)
+    monkeypatch.setattr(app, "send_task", lambda name, **options: sent.append(name))
+
+    with pytest.raises(RuntimeError):
+        app.tasks[INGEST_SOURCE].apply(args=["openshift-runbooks"], throw=True)
+
+    assert sent == []
+
+
+def test_the_embedding_task_embeds_the_source_it_names_and_logs_the_counts(
+    app: Celery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+
+    async def embed(source_name: str) -> EmbedSummary:
+        started.append(source_name)
+        return EmbedSummary(
+            source_name, "text-embedding-3-small", embedded=12, too_long=1, already=300
+        )
+
+    monkeypatch.setattr(tasks, "embed", embed)
+
+    with capture_logs() as logs:
+        app.tasks[EMBED_SOURCE].apply(args=["openshift-runbooks"], throw=True)
+
+    assert started == ["openshift-runbooks"]
+    assert {
+        "event": "source_embedded",
+        "source": "openshift-runbooks",
+        "model": "text-embedding-3-small",
+        "embedded": 12,
+        "too_long": 1,
+        "already": 300,
+        "log_level": "info",
+    } in logs
 
 
 # --- The command that queues runs --------------------------------------------------------------

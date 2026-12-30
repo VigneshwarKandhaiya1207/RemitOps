@@ -137,6 +137,14 @@ class EmbeddingSettings(_Group):
     # the longest input under its 300,000-token cap.
     batch_size: int = Field(default=16, ge=1, le=32)
     timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    # Chunks one embedding run may send at most, checked before any is sent (S2-7b).
+    max_texts_per_run: int = Field(default=5000, ge=1)
+
+    @field_validator("openai_api_key", mode="before")
+    @classmethod
+    def _blank_key_is_no_key(cls, value: object) -> object:
+        # Compose passes an unset variable on as an empty one.
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("tei_url")
     @classmethod

@@ -228,6 +228,9 @@ services:
       WORKER_NAME: bulk
       # Ingestion runs here, so only this worker may write runbooks (remitops_ingest).
       REMITOPS_DB__INGEST_URL: postgresql+psycopg://remitops_ingest:${REMITOPS_BOOTSTRAP_INGEST_PASSWORD:?set in .env}@postgres:5432/postgres
+      # Embedding runs here too (S2-7b), so only this worker holds the key. Unset, the stack still
+      # starts and an embedding run fails at once, naming the variable.
+      REMITOPS_EMBEDDINGS__OPENAI_API_KEY: ${REMITOPS_EMBEDDINGS__OPENAI_API_KEY:-}
     healthcheck: *worker-healthcheck
     depends_on:
       setup: { condition: service_completed_successfully }
