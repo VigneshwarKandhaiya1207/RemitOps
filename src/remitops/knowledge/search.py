@@ -18,8 +18,10 @@ each row by the user's teams, roles and capabilities before the code sees it (S2
    table and the best full-text matches from chunks.tsv, k_candidates from each, both under
    row-level security. HNSW scans iteratively in strict order, so rows the user cannot read do
    not use up the candidates: the index keeps going until it has enough readable ones.
-6. The two ranked lists are fused here by weighted reciprocal rank fusion (fuse()), ties broken
-   by chunk ID, and the top_k returned with how each ranked.
+6. The two ranked lists are fused here by weighted reciprocal rank fusion (fuse()), and the
+   top_k returned with how each ranked. A tie goes to the chunk nearer in meaning, never to a
+   random ID: chunk IDs are made at ingestion, so the same corpus ingested twice would otherwise
+   rank its ties differently.
 
 Full text matches any of the question's words (each stemmed, stop words dropped) and ranks with
 ts_rank_cd, headings weighing more than content (migration 0009). A list weighted 0 is not
@@ -28,6 +30,7 @@ searched: with the vector list off, no question is embedded at all.
 The log line `search` holds counts and the model, never the question.
 """
 
+import math
 import time
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -98,14 +101,22 @@ def fuse(
     weight_text: float,
     top_k: int,
 ) -> list[tuple[str, float]]:
-    """Each list's chunk IDs, best first, fused: the top_k by score, then by chunk ID."""
+    """Each list's chunk IDs, best first, fused: the top_k by score.
+
+    A tie goes to the better vector rank (nearer in meaning), then the better text rank, of the
+    lists that count. Ranks within a list are unique, so two different chunks always differ
+    there; the chunk ID is a last resort that a well-formed input never reaches.
+    """
     scores: dict[str, float] = {}
-    for ranked, weight in ((vector, weight_vector), (text, weight_text)):
+    ranks: dict[str, list[float]] = {}
+    for place, (ranked, weight) in enumerate(((vector, weight_vector), (text, weight_text))):
         if weight <= 0:
             continue
         for rank, chunk_id in enumerate(ranked, start=1):
             scores[chunk_id] = scores.get(chunk_id, 0.0) + weight / (rrf_k + rank)
-    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
+            ranks.setdefault(chunk_id, [math.inf, math.inf])[place] = rank
+    order = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], *ranks[chunk_id], chunk_id))
+    return [(chunk_id, scores[chunk_id]) for chunk_id in order[:top_k]]
 
 
 def query_settings(active: RegisteredModel, embeddings: EmbeddingSettings) -> EmbeddingSettings:

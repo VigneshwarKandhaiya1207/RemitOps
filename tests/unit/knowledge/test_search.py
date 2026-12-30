@@ -52,11 +52,22 @@ def test_a_list_weighted_zero_counts_for_nothing_and_adds_no_chunk() -> None:
     assert [chunk for chunk, _ in fused] == ["a", "b"]
 
 
-def test_equal_scores_are_ordered_by_chunk_id_so_results_never_shuffle() -> None:
-    # "z" first in one list and "a" first in the other score exactly the same.
+def test_equal_scores_go_to_the_nearer_in_meaning() -> None:
+    # "z" first by vector and "a" first by text score exactly the same; the nearer in meaning
+    # wins, whatever their IDs.
     fused = fuse(["z"], ["a"], **RRF)
 
-    assert [chunk for chunk, _ in fused] == ["a", "z"]
+    assert [chunk for chunk, _ in fused] == ["z", "a"]
+
+
+def test_a_tie_never_depends_on_chunk_ids_which_ingestion_makes_at_random() -> None:
+    # The first golden question's case: the Meaning is 1st by vector and 2nd by text, the
+    # Diagnosis the other way round, so both score 1/61 + 1/62. Whichever ID either chunk gets,
+    # the Meaning ranks first.
+    for meaning, diagnosis in (("a", "b"), ("b", "a")):
+        fused = fuse([meaning, diagnosis], [diagnosis, meaning], **RRF)
+
+        assert [chunk for chunk, _ in fused] == [meaning, diagnosis]
 
 
 def test_only_the_top_k_are_kept() -> None:
