@@ -7,17 +7,25 @@ every row it writes against the registry that setup wrote (migration 0007), so t
 cannot grant a runbook to an extra reader even by mistake; it copies owner team, classification
 and readers from the registry so that the code and the check agree.
 
-1. Fetch, outside any transaction: the network may take minutes, and no lock is held meanwhile.
-   A pinned commit makes the fetch repeatable, so a second delivery fetches the same files.
+1. Read the blob hashes of the source's documents made with the current keys, in a short
+   read-only transaction. Then fetch, outside any transaction: the network may take minutes, and
+   no lock is held meanwhile. A file whose blob hash is the stored one is not downloaded
+   (ADR-0005, decision 3). A pinned commit makes the fetch repeatable, so a second delivery
+   fetches the same files.
 2. One transaction, under one lock per source: every change is saved, or none is, and two runs
    of the same source never write at once. Waiting for the lock is bounded; a run that waits too
    long is tried again later.
 3. Inside it, the source must still be the registry's: same commit, address, licence, owner
    team, classification and readers. If not, the image's sources file and the database disagree,
-   a broken deployment: the run is refused, not guessed.
+   a broken deployment: the run is refused, not guessed. Each file not downloaded must still be
+   stored with the same blob hash and keys; if another run changed it meanwhile, this run has
+   not read the file, so it stores nothing and is tried again.
 4. Each file is compared with the stored document of the same path: new ones are added with the
    registry's readers, changed ones get a new version, documents whose file is gone are removed
-   with their access entries and chunks, and the rest is not touched.
+   with their access entries and chunks, and the rest is not touched. A file not downloaded is
+   unchanged. Each document records its file's blob hash; a downloaded file found unchanged
+   whose hash is missing or different (stored before migration 0012) gets it, with no new
+   version.
 5. A new or changed file, or one whose chunks were made with other keys (another chunker,
    other limits, another redaction version), is redacted and split again into sections, chunks
    and code units (preparation.py). Each kind is matched to the stored rows by hash: a match
@@ -101,6 +109,7 @@ class Summary:
     changed: int
     removed: int
     unchanged: int
+    downloaded: int = 0  # Markdown files read from GitHub; the others were stored unchanged
     skipped: dict[str, int] = field(default_factory=dict)  # files the fetcher skipped, by reason
     rechunked: int = 0  # unchanged files chunked again, for another chunking or redaction key
     # Rows of the documents written; a removed document's go with it, uncounted.
@@ -110,15 +119,24 @@ class Summary:
     redacted: dict[str, int] = field(default_factory=dict)  # by kind, in the files processed
 
 
-def compare(files: Iterable[FetchedFile], stored: Mapping[str, str]) -> Plan:
-    """Compare fetched files with stored documents, given as path -> content hash."""
+def compare(
+    files: Iterable[FetchedFile], stored: Mapping[str, str], not_downloaded: Iterable[str] = ()
+) -> Plan:
+    """Compare fetched files with stored documents, given as path -> content hash.
+
+    A file not downloaded, because its blob hash is the stored one, is unchanged: its document is
+    never removed for it.
+    """
     fetched = {file.path: file for file in files}
+    held = set(not_downloaded) & stored.keys()
     kept = sorted(fetched.keys() & stored.keys())
     return Plan(
         added=tuple(fetched[path] for path in sorted(fetched.keys() - stored.keys())),
         changed=tuple(fetched[p] for p in kept if fetched[p].content_hash != stored[p]),
-        removed=tuple(sorted(stored.keys() - fetched.keys())),
-        unchanged=tuple(p for p in kept if fetched[p].content_hash == stored[p]),
+        removed=tuple(sorted(stored.keys() - fetched.keys() - held)),
+        unchanged=tuple(
+            sorted([p for p in kept if fetched[p].content_hash == stored[p]] + list(held))
+        ),
     )
 
 
@@ -145,14 +163,23 @@ _READERS = text(
     "SELECT grantee_type, grantee FROM remitops.source_readers WHERE source_id = :source_id"
 )
 _STORED = text(
-    "SELECT id, path, content_hash, chunking, redaction"
+    "SELECT id, path, content_hash, chunking, redaction, git_blob_sha"
     " FROM remitops.documents WHERE source_id = :source_id"
 )
+# Before the fetch: the files that need not be downloaded, if nothing changes meanwhile.
+_READ_ONLY = text("SET TRANSACTION READ ONLY")
+_KNOWN = text(
+    "SELECT d.path, d.git_blob_sha FROM remitops.documents d"
+    " JOIN remitops.sources s ON s.id = d.source_id"
+    " WHERE s.name = :name AND d.chunking = :chunking AND d.redaction = :redaction"
+    " AND d.git_blob_sha IS NOT NULL"
+)
+_SET_BLOB = text("UPDATE remitops.documents SET git_blob_sha = :git_blob_sha WHERE id = :id")
 _ADD = text(
-    "INSERT INTO remitops.documents"
-    " (source_id, path, title, classification, owner_team, content_hash, chunking, redaction)"
+    "INSERT INTO remitops.documents (source_id, path, title, classification, owner_team,"
+    " content_hash, git_blob_sha, chunking, redaction)"
     " VALUES (:source_id, :path, :title, :classification, :owner_team, :content_hash,"
-    " :chunking, :redaction)"
+    " :git_blob_sha, :chunking, :redaction)"
     " RETURNING id"
 )
 _GRANT = text(
@@ -161,13 +188,13 @@ _GRANT = text(
 )
 _CHANGE = text(
     "UPDATE remitops.documents SET title = :title, content_hash = :content_hash,"
-    " chunking = :chunking, redaction = :redaction, version = version + 1, updated_at = now()"
-    " WHERE id = :id"
+    " git_blob_sha = :git_blob_sha, chunking = :chunking, redaction = :redaction,"
+    " version = version + 1, updated_at = now() WHERE id = :id"
 )
 # The same runbook, chunked again: no new version.
 _RECHUNK = text(
-    "UPDATE remitops.documents SET title = :title, chunking = :chunking, redaction = :redaction,"
-    " updated_at = now() WHERE id = :id"
+    "UPDATE remitops.documents SET title = :title, git_blob_sha = :git_blob_sha,"
+    " chunking = :chunking, redaction = :redaction, updated_at = now() WHERE id = :id"
 )
 _SECTIONS = text(
     "SELECT id, ordinal, content_hash FROM remitops.sections WHERE document_id = :document_id"
@@ -254,7 +281,15 @@ async def ingest(
     Raises FetchError or IngestError with no document written; a refused fetch is still audited.
     """
     try:
-        fetched = await fetch_source(source, http, limits or Limits())
+        async with engine.begin() as connection:
+            await connection.execute(_READ_ONLY)
+            chunking, redaction = preparer.keys
+            values = {"name": source.name, "chunking": chunking, "redaction": redaction}
+            known = {row.path: row.git_blob_sha for row in await connection.execute(_KNOWN, values)}
+    except DBAPIError as error:
+        raise _database_error(source, error) from error
+    try:
+        fetched = await fetch_source(source, http, limits or Limits(), known=known)
     except FetchError as error:
         if not error.temporary:
             try:
@@ -268,7 +303,10 @@ async def ingest(
                         reason=str(error),
                     )
             except DBAPIError as failed:
-                raise _database_error(source, failed) from failed
+                # Said in the error itself: an exception's context is lost when the database's
+                # error is raised in one of SQLAlchemy's greenlets, so the chain cannot say it.
+                unrecorded = "while recording that the fetcher refused the source"
+                raise _database_error(source, failed, unrecorded) from failed
         raise
     try:
         async with engine.begin() as connection:
@@ -277,13 +315,12 @@ async def ingest(
         raise _database_error(source, error) from error
 
 
-def _database_error(source: Source, error: DBAPIError) -> IngestError:
+def _database_error(source: Source, error: DBAPIError, doing: str = "") -> IngestError:
     # The type and the code only: the database's message may quote a row or a name.
     found = type(error.orig).__name__ if error.orig is not None else type(error).__name__
-    return IngestError(
-        f"{source.name}: the database failed ({found}, SQLSTATE {sqlstate(error) or 'none'})",
-        temporary=temporary(error),
-    )
+    code = sqlstate(error) or "none"
+    message = f"{source.name}: the database failed ({found}, SQLSTATE {code})"
+    return IngestError(f"{message} {doing}" if doing else message, temporary=temporary(error))
 
 
 async def write(
@@ -310,10 +347,17 @@ async def write(
     rows = (await connection.execute(_STORED, {"source_id": source_id})).all()
     stored = {row.path: row.content_hash for row in rows}
     document_ids = {row.path: row.id for row in rows}
-    plan = compare(fetched.files, stored)
+    held = {row.path: (row.git_blob_sha, row.chunking, row.redaction) for row in rows}
+    for path, blob_sha in fetched.not_downloaded.items():
+        if held.get(path) != (blob_sha, *preparer.keys):
+            raise IngestError(
+                f"{source.name}: {path} changed while it was being fetched", temporary=True
+            )
+    plan = compare(fetched.files, stored, fetched.not_downloaded)
     by_path = {file.path: file for file in fetched.files}
+    downloaded_unchanged = [by_path[path] for path in plan.unchanged if path in by_path]
     rechunk = stale(
-        (by_path[path] for path in plan.unchanged),
+        downloaded_unchanged,
         {row.path: (row.chunking, row.redaction) for row in rows},
         preparer.keys,
     )
@@ -333,6 +377,7 @@ async def write(
                     "classification": registered.classification,
                     "owner_team": registered.owner_team,
                     "content_hash": file.content_hash,
+                    "git_blob_sha": file.blob_sha,
                     "chunking": chunking,
                     "redaction": redaction,
                 },
@@ -352,10 +397,21 @@ async def write(
             document_id = document_ids[file.path]
             values = {"id": document_id, "title": prepared.title, "chunking": chunking}
             values["redaction"] = redaction
+            values["git_blob_sha"] = file.blob_sha
             if statement is _CHANGE:
                 values["content_hash"] = file.content_hash
             await connection.execute(statement, values)
             await rows_of.write(document_id, prepared, new=False)
+    # Downloaded, unchanged and not chunked again, but stored without this blob hash: as every
+    # document before migration 0012. Only the hash is written; no new version.
+    rechunked = {file.path for file in rechunk}
+    missing = [
+        {"id": document_ids[file.path], "git_blob_sha": file.blob_sha}
+        for file in downloaded_unchanged
+        if file.path not in rechunked and held[file.path][0] != file.blob_sha
+    ]
+    if missing:  # no statement without rows
+        await connection.execute(_SET_BLOB, missing)
     for path in plan.removed:  # with its access entries and all its rows (ON DELETE CASCADE)
         await connection.execute(_REMOVE, {"source_id": source_id, "path": path})
 
@@ -366,6 +422,7 @@ async def write(
         changed=len(plan.changed),
         removed=len(plan.removed),
         unchanged=len(plan.unchanged) - len(rechunk),
+        downloaded=fetched.downloaded,
         skipped=dict(fetched.skipped),
         rechunked=len(rechunk),
         sections=dict(rows_of.counts["sections"]),
@@ -383,6 +440,7 @@ async def write(
         changed=summary.changed,
         removed=summary.removed,
         unchanged=summary.unchanged,
+        downloaded=summary.downloaded,
         skipped=summary.skipped,
         rechunked=summary.rechunked,
         sections=summary.sections,

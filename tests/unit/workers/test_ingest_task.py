@@ -68,6 +68,7 @@ def test_the_task_ingests_the_source_it_names_and_logs_the_counts(
         "changed": 1,
         "removed": 0,
         "unchanged": 5,
+        "downloaded": 0,
         "skipped": {},
         "rechunked": 0,
         "sections": {"added": 0, "kept": 0, "removed": 0},

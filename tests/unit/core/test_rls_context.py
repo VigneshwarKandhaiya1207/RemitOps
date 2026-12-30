@@ -135,9 +135,10 @@ DIRECT = {
     # sources and source_readers, written at deployment as the migrator. A removed source takes
     # its documents with it through foreign keys, never through a statement here.
     "knowledge/registry.py": 1,
-    # As remitops_ingest, which reads every row through its own rules: a run's documents and its
-    # audit entry, and an audit entry alone when the fetcher refuses a source.
-    "knowledge/ingest.py": 2,
+    # As remitops_ingest, which reads every row through its own rules: the stored blob hashes
+    # before the fetch (read only), a run's documents and its audit entry, and an audit entry
+    # alone when the fetcher refuses a source.
+    "knowledge/ingest.py": 3,
     # The command that queues runs logs in once as remitops_ingest and runs SELECT 1, reading no
     # table, so a wrong password stops it before any run is queued (S2-6j).
     "workers/ingest.py": 1,

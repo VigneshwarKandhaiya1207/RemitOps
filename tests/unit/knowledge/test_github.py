@@ -4,9 +4,14 @@ The fetcher trusts nothing it receives: each file's Git hash, computed from the 
 must equal the hash in the tree at the pinned commit, and the licence file at that commit must
 hold the declared licence's opening words. A source is refused whole when it cannot be trusted
 whole; a single odd file is skipped and counted.
+
+A file whose blob hash in the tree equals the one stored for its path is not downloaded at all
+(ADR-0005, decision 3): it was hash-checked by the run that stored it, at a pinned commit. The
+licence file is always downloaded, and the limits count every file in the tree.
 """
 
 import hashlib
+from collections.abc import Mapping
 from typing import Any
 
 import httpx2
@@ -14,7 +19,7 @@ import pytest
 
 from remitops.knowledge.github import FetchError, Limits, fetch_source
 from remitops.knowledge.sources import Source
-from tests.unit.knowledge.fake_github import API, RAW, FakeGitHub
+from tests.unit.knowledge.fake_github import API, RAW, FakeGitHub, git_blob_hash
 
 COMMIT = "dbe71e8ede3341f9db8714a91b4e6a04d587b527"
 REPOSITORY = "openshift/runbooks"
@@ -47,9 +52,14 @@ def github(files: dict[str, bytes] | None = None, **options: Any) -> FakeGitHub:
     return FakeGitHub(REPOSITORY, COMMIT, content, **options)
 
 
-async def fetch(fake: FakeGitHub, limits: Limits | None = None, **changes: Any) -> Any:
+async def fetch(
+    fake: FakeGitHub,
+    limits: Limits | None = None,
+    known: Mapping[str, str] | None = None,
+    **changes: Any,
+) -> Any:
     async with fake.client() as http:
-        return await fetch_source(source(**changes), http, limits or Limits())
+        return await fetch_source(source(**changes), http, limits or Limits(), known=known)
 
 
 # --- What is fetched ---------------------------------------------------------------------------
@@ -62,8 +72,10 @@ async def test_each_markdown_file_in_the_folder_is_fetched_with_its_hash_and_tit
     assert runbook.path == "alerts/KubePodCrashLooping.md"
     assert runbook.text == RUNBOOK.decode()
     assert runbook.content_hash == hashlib.sha256(RUNBOOK).hexdigest()
+    assert runbook.blob_sha == git_blob_hash(RUNBOOK)  # as the tree gives it, and checked
     assert runbook.title == "KubePodCrashLooping"
     assert fetched.skipped == {}
+    assert fetched.not_downloaded == {}
 
 
 async def test_subfolders_are_included_and_nothing_outside_the_folder() -> None:
@@ -277,6 +289,73 @@ async def test_odd_files_are_skipped_and_counted() -> None:
     }
     downloaded = [url for url in fake.requested() if url.startswith(f"{RAW}/")]
     assert not [url for url in downloaded if "Large" in url or "Link" in url or "Hidden" in url]
+
+
+# --- Files already stored are not downloaded ----------------------------------------------------
+
+PATH = "alerts/KubePodCrashLooping.md"
+
+
+def raw_downloads(fake: FakeGitHub) -> list[str]:
+    return [url.rsplit("/", 1)[-1] for url in fake.requested() if url.startswith(f"{RAW}/")]
+
+
+async def test_a_file_stored_with_the_same_blob_hash_is_not_downloaded() -> None:
+    fake = github()
+
+    fetched = await fetch(fake, known={PATH: git_blob_hash(RUNBOOK)})
+
+    assert fetched.files == ()
+    assert fetched.not_downloaded == {PATH: git_blob_hash(RUNBOOK)}
+    assert fetched.downloaded == 0
+    assert raw_downloads(fake) == ["LICENSE"]  # the licence is checked every time
+
+
+async def test_a_file_whose_blob_hash_changed_is_downloaded_and_checked() -> None:
+    fake = github()
+
+    fetched = await fetch(fake, known={PATH: git_blob_hash(b"# What was stored before\n")})
+
+    assert [f.path for f in fetched.files] == [PATH]
+    assert fetched.not_downloaded == {}
+    assert fetched.downloaded == 1
+    assert raw_downloads(fake) == ["LICENSE", "KubePodCrashLooping.md"]
+
+
+async def test_only_the_files_stored_unchanged_are_left_out() -> None:
+    new = b"# KubeAPIDown\n"
+    fake = github({PATH: RUNBOOK, "alerts/KubeAPIDown.md": new})
+
+    fetched = await fetch(fake, known={PATH: git_blob_hash(RUNBOOK)})
+
+    assert [f.path for f in fetched.files] == ["alerts/KubeAPIDown.md"]
+    assert fetched.not_downloaded == {PATH: git_blob_hash(RUNBOOK)}
+
+
+async def test_a_stored_path_no_longer_in_the_tree_is_not_listed() -> None:
+    # Its document is then removed, as for any file gone from the folder.
+    fetched = await fetch(github(), known={"alerts/Gone.md": git_blob_hash(b"# Gone\n")})
+
+    assert [f.path for f in fetched.files] == [PATH]
+    assert fetched.not_downloaded == {}
+
+
+async def test_the_limits_count_files_that_are_not_downloaded() -> None:
+    files = {f"alerts/{n}.md": f"# {n}\n".encode() for n in "abc"}
+    known = {path: git_blob_hash(data) for path, data in files.items()}
+
+    with pytest.raises(FetchError, match="limit"):
+        await fetch(github(files), Limits(max_files=2), known=known)
+
+
+async def test_a_file_skipped_for_a_reason_is_skipped_even_when_known() -> None:
+    fake = github({"alerts/Good.md": b"# Good\n"}, links=("alerts/Link.md",))
+    known = {"alerts/Link.md": git_blob_hash(b"../elsewhere.md")}  # a link's blob is its target
+
+    fetched = await fetch(fake, known=known)
+
+    assert fetched.skipped == {"link": 1}
+    assert fetched.not_downloaded == {}
 
 
 # --- When GitHub misbehaves --------------------------------------------------------------------

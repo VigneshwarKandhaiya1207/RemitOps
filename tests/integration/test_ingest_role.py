@@ -8,7 +8,7 @@ classification must be its source's, and an access entry must name one of its so
 So even with these credentials, nobody can grant a runbook to an extra team.
 
 Nor can a written row be moved to where other readers would see it: the role may update only
-the columns ingestion writes (migrations 0010 and 0011), never a document's source, a chunk's,
+the columns ingestion writes (migrations 0010 to 0012), never a document's source, a chunk's,
 section's or code unit's document, their text, an access entry or a link.
 """
 
@@ -57,13 +57,14 @@ PLATFORM_ONLY = Source.model_validate(
     }
 )
 
-# What ingestion updates, and nothing else (migrations 0010 and 0011).
+# What ingestion updates, and nothing else (migrations 0010 to 0012).
 UPDATABLE = [
     ("chunks", "ordinal"),
     ("code_units", "ordinal"),
     ("code_units", "section_id"),
     ("documents", "chunking"),
     ("documents", "content_hash"),
+    ("documents", "git_blob_sha"),
     ("documents", "redaction"),
     ("documents", "title"),
     ("documents", "updated_at"),

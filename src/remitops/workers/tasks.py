@@ -61,6 +61,7 @@ def ingest_source(source_name: str) -> None:
         changed=summary.changed,
         removed=summary.removed,
         unchanged=summary.unchanged,
+        downloaded=summary.downloaded,
         skipped=summary.skipped,
         rechunked=summary.rechunked,
         sections=summary.sections,
