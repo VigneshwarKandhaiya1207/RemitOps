@@ -146,10 +146,12 @@ def test_flower_runs_from_the_api_image_under_its_prefix_watching_the_workers_br
 # --- Who may write runbooks --------------------------------------------------------------------
 
 
-def test_only_the_bulk_worker_holds_the_ingestion_credentials() -> None:
+def test_only_the_bulk_worker_and_setup_hold_the_ingestion_credentials() -> None:
     holders = {name for name in services() if "REMITOPS_DB__INGEST_URL" in environment(name)}
 
-    assert holders == {"worker-bulk"}
+    # setup runs the embedding model switch (S2-7c), which counts the chunks without a vector as
+    # the ingest role, read-only: the migrator may not read chunks.
+    assert holders == {"setup", "worker-bulk"}
     assert "environment" not in observability()["flower"]
 
 

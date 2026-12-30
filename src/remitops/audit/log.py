@@ -33,6 +33,7 @@ type Event = Literal[
     "knowledge.ingested",
     "knowledge.refused",
     "knowledge.embedded",
+    "knowledge.model_switched",
 ]
 EVENTS: frozenset[str] = frozenset(get_args(Event.__value__))
 

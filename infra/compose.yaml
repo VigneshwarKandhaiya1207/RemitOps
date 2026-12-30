@@ -166,6 +166,9 @@ services:
       <<: *remitops-env
       # Only this one-shot service holds the schema owner's and the administrator's credentials.
       REMITOPS_DB__MIGRATOR_URL: postgresql+psycopg://remitops_migrator:${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}@postgres:5432/postgres
+      # Only for switching the embedding model (S2-7c): the migrator may not read chunks, so the
+      # switch counts the ones without a vector as the ingest role, read-only.
+      REMITOPS_DB__INGEST_URL: postgresql+psycopg://remitops_ingest:${REMITOPS_BOOTSTRAP_INGEST_PASSWORD:?set in .env}@postgres:5432/postgres
       REMITOPS_BOOTSTRAP_ADMIN_URL: postgresql+psycopg://postgres:${POSTGRES_ADMIN_PASSWORD:?set in .env}@postgres:5432/postgres
       REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD: ${REMITOPS_BOOTSTRAP_MIGRATOR_PASSWORD:?set in .env}
       REMITOPS_BOOTSTRAP_APP_PASSWORD: ${REMITOPS_BOOTSTRAP_APP_PASSWORD:?set in .env}
@@ -231,6 +234,11 @@ services:
       # Embedding runs here too (S2-7b), so only this worker holds the key. Unset, the stack still
       # starts and an embedding run fails at once, naming the variable.
       REMITOPS_EMBEDDINGS__OPENAI_API_KEY: ${REMITOPS_EMBEDDINGS__OPENAI_API_KEY:-}
+      # The model the embed job fills (S2-7c): the active one, or one to switch to. The defaults
+      # are the settings' own.
+      REMITOPS_EMBEDDINGS__PROVIDER: ${REMITOPS_EMBEDDINGS__PROVIDER:-openai}
+      REMITOPS_EMBEDDINGS__MODEL: ${REMITOPS_EMBEDDINGS__MODEL:-text-embedding-3-small}
+      REMITOPS_EMBEDDINGS__DIMENSIONS: ${REMITOPS_EMBEDDINGS__DIMENSIONS:-1536}
     healthcheck: *worker-healthcheck
     depends_on:
       setup: { condition: service_completed_successfully }

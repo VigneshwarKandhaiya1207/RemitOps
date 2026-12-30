@@ -57,10 +57,10 @@ PLATFORM_ONLY = Source.model_validate(
     }
 )
 
-# The embedding registry, which only the migrator writes, and the active model's vectors, which
-# ingestion adds and removes but never rewrites (migration 0013).
+# The embedding registry, which only the migrator writes, and each model's vectors, which
+# ingestion adds and removes but never rewrites (migrations 0013 and 0014).
 EMBEDDING_REGISTRY = "embedding_models"
-VECTORS = "embeddings_text_embedding_3_small"
+VECTORS = ("embeddings_text_embedding_3_small", "embeddings_text_embedding_3_large_1536")
 
 # What ingestion updates, and nothing else (migrations 0010 to 0012).
 UPDATABLE = [
@@ -158,7 +158,7 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
     columns = admin.execute(
         "SELECT table_name, column_name, privilege_type FROM information_schema.column_privileges"
         " WHERE grantee = %s AND table_name <> ALL (%s) ORDER BY 1, 2, 3",
-        (INGEST_ROLE, [*TABLES, "source_readers", EMBEDDING_REGISTRY, VECTORS]),
+        (INGEST_ROLE, [*TABLES, "source_readers", EMBEDDING_REGISTRY, *VECTORS]),
     ).fetchall()
     # A table-wide grant shows on every column too, so only UPDATE is read here: it must be
     # granted column by column.
@@ -173,7 +173,7 @@ def test_ingestion_may_write_documents_and_only_read_the_registry(
         "source_readers": "SELECT",
         **{table: "DELETE,INSERT,SELECT" for table in WITH_CONTENT},
         EMBEDDING_REGISTRY: "SELECT",
-        VECTORS: "DELETE,INSERT,SELECT",
+        **dict.fromkeys(VECTORS, "DELETE,INSERT,SELECT"),
     }
     assert updatable == UPDATABLE
     # Adding audit entries, and only the columns a writer may choose (migration 0008).

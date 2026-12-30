@@ -32,6 +32,7 @@ POLICY = load_policy(Path(__file__).resolve().parents[2] / "policy" / "policy.ya
 TIMEOUT_MS = 15_000
 HASH = "b" * 64
 VECTORS = "remitops.embeddings_text_embedding_3_small"  # the active model's table (0013)
+LARGE = "remitops.embeddings_text_embedding_3_large_1536"  # a registered, inactive model (0014)
 
 
 def user(name: str, roles: set[str], teams: set[str]) -> Principal:
@@ -129,11 +130,12 @@ async def engine(
             " (document_id, chunk_id, code_unit_id, part, parts) VALUES (%s, %s, %s, 1, 1)",
             (document[0], chunk[0], unit[0]),
         )
-        admin.execute(
-            f"INSERT INTO {VECTORS} (document_id, chunk_id, embedding)"  # noqa: S608
-            " VALUES (%s, %s, array_fill(0.01, ARRAY[1536])::extensions.vector)",
-            (document[0], chunk[0]),
-        )
+        for table in (VECTORS, LARGE):
+            admin.execute(
+                f"INSERT INTO {table} (document_id, chunk_id, embedding)"  # noqa: S608
+                " VALUES (%s, %s, array_fill(0.01, ARRAY[1536])::extensions.vector)",
+                (document[0], chunk[0]),
+            )
     engine = create_async_engine(url_for(migrated, APP_ROLE, APP_PASSWORD))
     yield engine
     await engine.dispose()
@@ -188,6 +190,8 @@ PARTS = {
     ),
     # A chunk's embedding, read alone: one per document here.
     "embeddings": (f"SELECT document_id::text FROM {VECTORS}", None),  # noqa: S608
+    # The same rules on every model's table, active or not: one per document here too.
+    "embeddings_inactive_model": (f"SELECT document_id::text FROM {LARGE}", None),  # noqa: S608
 }
 
 
@@ -265,6 +269,10 @@ async def test_a_user_sees_only_the_access_entries_that_name_them(engine: AsyncE
         " SELECT document_id, id, array_fill(0.5, ARRAY[1536])::extensions.vector"
         " FROM remitops.chunks",
         f"DELETE FROM {VECTORS}",  # noqa: S608
+        f"INSERT INTO {LARGE} (document_id, chunk_id, embedding)"  # noqa: S608
+        " SELECT document_id, id, array_fill(0.5, ARRAY[1536])::extensions.vector"
+        " FROM remitops.chunks",
+        f"DELETE FROM {LARGE}",  # noqa: S608
     ],
     ids=[
         "add-a-chunk",
@@ -279,6 +287,8 @@ async def test_a_user_sees_only_the_access_entries_that_name_them(engine: AsyncE
         "remove-a-link",
         "plant-an-embedding",
         "remove-embeddings",
+        "plant-an-inactive-models-embedding",
+        "remove-an-inactive-models-embeddings",
     ],
 )
 async def test_the_application_cannot_change_what_it_may_read(
