@@ -33,7 +33,8 @@ Hugo shortcodes are rendered first (hugo.py, ADR-0007 rule 8), so headings and t
 the site shows them. Every piece is then cut from that text, never rewritten: each line of a
 chunk is text from the rendered document, so a citation can quote it. Only the fences of a
 split code block, and a split table's header, are repeated. Blank lines and link reference
-definitions between blocks are not kept.
+definitions between blocks are not kept, except that the items of one list, and the blocks of
+one step, are spaced as the document spaces them: a loose list stays loose (version 5).
 
 The output depends only on the text, the limits and the token counter. Any change to it must
 raise CHUNKER_VERSION, so that stored chunks made the old way are made again.
@@ -52,7 +53,7 @@ from remitops.knowledge.cuts import cuts, language
 from remitops.knowledge.github import body_of, title_of
 from remitops.knowledge.hugo import render
 
-CHUNKER_VERSION = "4"
+CHUNKER_VERSION = "5"
 SEPARATOR = " \u203a "  # a single right-pointing angle quotation mark
 
 TokenCounter = Callable[[str], int]
@@ -241,7 +242,7 @@ class _Block:
     start: int
     end: int
     kind: str  # paragraph, item, code, table, heading or other
-    list_id: int | None = None  # list items of one list are joined by a single newline
+    list_id: int | None = None  # items of one list are spaced as the document spaces them
     inner: tuple[int, int] | None = None  # code: the lines inside the fences; table: the rows
     opener: str = ""  # code: the opening fence; table: the header and its delimiter row
     closer: str = ""  # code: the closing fence
@@ -717,8 +718,11 @@ class _Packer:
             gap_end = block.start if block.start >= previous_end else start
             return "\n" if self.body.count("\n", previous_end, gap_end) <= 1 else "\n\n"
         root, previous_root = _root(block), _root(previous)
-        same_list = root.list_id is not None and root.list_id == previous_root.list_id
-        return "\n" if same_list else "\n\n"
+        if root.list_id is None or root.list_id != previous_root.list_id:
+            return "\n\n"
+        # Two items of one list: a blank line between them only where the document has one, so
+        # a loose list stays loose and a tight one tight (version 5).
+        return "\n" if self.body.count("\n", previous_root.end, root.start) <= 1 else "\n\n"
 
     def _step_lines(self, before: list[tuple[_Block, int, int]], block: _Block, start: int) -> str:
         """The first lines of the steps around a run that the piece does not show yet."""
