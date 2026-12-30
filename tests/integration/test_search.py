@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from remitops.core.db_bootstrap import APP_ROLE, MIGRATOR_ROLE, BootstrapSettings
 from remitops.core.settings import RetrievalSettings
 from remitops.identity.principal import Principal
-from remitops.knowledge.embed import embed_source
+from remitops.knowledge.embed import RegisteredModel, embed_source
+from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
 from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.search import SearchError, SearchResult, search
 from remitops.knowledge.sources import Source
@@ -116,21 +117,36 @@ async def app_engine(corpus: BootstrapSettings) -> AsyncIterator[AsyncEngine]:
     await app.dispose()
 
 
+class Serving:
+    """What the API passes as provider_for: here always the same provider, noting each model asked
+    for."""
+
+    def __init__(self, provider: EmbeddingProvider) -> None:
+        self.provider = provider
+        self.asked: list[RegisteredModel] = []
+
+    async def __call__(self, active: RegisteredModel) -> EmbeddingProvider:
+        self.asked.append(active)
+        return self.provider
+
+
 async def ask(
     app: AsyncEngine,
     question: str,
     user: Principal = BOTH,
     *,
-    provider: RecordedProvider | None = None,
+    provider: EmbeddingProvider | Serving | None = None,
     capabilities: frozenset[str] = READ,
     **settings: Any,
 ) -> SearchResult:
+    if not isinstance(provider, Serving):
+        provider = Serving(provider or RecordedProvider())
     return await search(
         app,
         user,
         question,
         capabilities=capabilities,
-        provider=provider or RecordedProvider(),
+        provider_for=provider,
         provider_kind="openai",
         redactor=REDACTOR,
         settings=RetrievalSettings(**settings),
@@ -359,3 +375,56 @@ async def test_a_switch_while_the_question_is_embedded_is_refused_as_temporary(
         await ask(app_engine, TARGET, provider=provider)
 
     assert refused.value.temporary is True
+
+
+# --- The provider the search is given (S2-8b) ----------------------------------------------------
+
+
+async def test_the_provider_is_asked_for_the_registry_s_active_model(
+    app_engine: AsyncEngine,
+) -> None:
+    serving = Serving(RecordedProvider())
+
+    await ask(app_engine, TARGET, provider=serving)
+
+    [active] = serving.asked
+    assert (active.provider, active.model, active.dimensions) == (
+        "openai",
+        "text-embedding-3-small",
+        1536,
+    )
+    assert active.table == "embeddings_text_embedding_3_small"
+    assert active.active
+
+
+async def test_with_the_vector_list_off_no_provider_is_asked_for(app_engine: AsyncEngine) -> None:
+    serving = Serving(RecordedProvider())
+
+    await ask(app_engine, TARGET, provider=serving, weight_vector=0.0)
+
+    assert serving.asked == []
+
+
+class Failing:
+    """A provider for the active model whose every call fails."""
+
+    model = "text-embedding-3-small"
+    revision = None
+    dimensions = 1536
+    max_input_tokens = 8192
+
+    def __init__(self, *, temporary: bool) -> None:
+        self.temporary = temporary
+
+    async def embed(self, texts: Any, purpose: Any) -> Any:
+        raise EmbeddingError("the provider is unreachable", temporary=self.temporary)
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+async def test_a_failing_provider_fails_the_search_and_says_whether_to_retry(
+    app_engine: AsyncEngine, temporary: bool
+) -> None:
+    with pytest.raises(SearchError, match="embedding") as raised:
+        await ask(app_engine, TARGET, provider=Failing(temporary=temporary))
+
+    assert raised.value.temporary is temporary

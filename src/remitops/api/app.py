@@ -23,6 +23,7 @@ from remitops.api.health import warm_up
 from remitops.api.logout import router as logout_router
 from remitops.api.permissions import check_declared
 from remitops.api.session import SessionCookieMiddleware
+from remitops.api.v1 import RunbookSearch
 from remitops.api.v1 import router as v1_router
 from remitops.api.verify import router as verify_router
 from remitops.audit.log import AuditTrail, DatabaseAuditTrail
@@ -31,6 +32,8 @@ from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
 from remitops.core.telemetry import build_tracer_provider, drop_query_string
 from remitops.harness.policy_file import load_policy
+from remitops.harness.redaction import load_redactor
+from remitops.knowledge.searcher import QueryProviders, Searcher
 
 
 def create_app(
@@ -40,11 +43,12 @@ def create_app(
     checks: Mapping[str, Check] | None = None,
     auth: Auth | None = None,
     audit: AuditTrail | None = None,
+    searcher: RunbookSearch | None = None,
 ) -> FastAPI:
     """Build the API.
 
-    Tests pass settings, a tracer provider, stub readiness checks, their own sign-in parts and
-    audit trail. In production all five are omitted: settings come from the environment, the
+    Tests pass settings, a tracer provider, stub readiness checks, their own sign-in parts, audit
+    trail and search. In production all six are omitted: settings come from the environment, the
     provider is built here, and the rest comes from real clients opened at startup.
     """
     settings = settings or get_settings()
@@ -52,6 +56,8 @@ def create_app(
         # Fail now, naming the variable, rather than at the first login.
         settings.require_session()
         settings.require_oidc()
+        if settings.embeddings.provider == "openai":
+            settings.embeddings.require_openai_key()  # every question is embedded (S2-8b)
     # An invalid policy stops the start: not running is safer than running with other rules.
     policy = load_policy(settings.policy_path)
     configure_logging(settings.log_level)
@@ -69,6 +75,13 @@ def create_app(
             app.state.audit = audit or DatabaseAuditTrail(resources.engine)
             app.state.auth = auth or Auth.open(
                 settings, resources.redis_core, http, app.state.audit
+            )
+            app.state.searcher = searcher or Searcher(
+                engine=resources.engine,  # remitops_app: every row under row-level security
+                provider_for=QueryProviders(settings.embeddings, http),
+                provider_kind=settings.embeddings.provider,
+                redactor=load_redactor(settings.redaction_path),
+                settings=settings.retrieval,
             )
         else:
             app.state.checks = dict(checks)
@@ -94,6 +107,7 @@ def create_app(
     )
     app.state.auth = auth
     app.state.audit = audit  # None until start-up opens the database, unless a test passes one
+    app.state.searcher = searcher  # likewise
     app.state.policy = policy
     app.include_router(health_router)
     app.include_router(auth_router)

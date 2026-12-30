@@ -6,10 +6,12 @@ GET routes skip the CSRF check (identity/csrf.py), so they must never change any
 """
 
 import json
-from typing import Annotated, Any
+from collections.abc import Set as AbstractSet
+from typing import Annotated, Any, Protocol
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from remitops.api.permissions import any_signed_in_user, requires
 from remitops.api.session import SignedIn, csrf_token, signed_in
@@ -18,6 +20,14 @@ from remitops.audit.verify import Verdict
 from remitops.harness.decisions import effective
 from remitops.harness.policy import Capability
 from remitops.harness.policy_file import LoadedPolicy
+from remitops.identity.principal import Principal
+from remitops.knowledge.search import SearchError, SearchResult
+
+# Far under the embedding model's limit: a question is a sentence or two, never a document.
+MAX_QUESTION_LENGTH = 2000
+SEARCH_RETRY_AFTER_SECONDS = 1
+
+log = structlog.get_logger(__name__)
 
 # On the router, not on each route: a route added later cannot forget it.
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(signed_in)])
@@ -75,3 +85,94 @@ async def audit_verify(request: Request) -> Verdict:
         return await trail.verify()
     except AuditUnavailableError:
         raise HTTPException(503, "Audit log unavailable") from None
+
+
+# --- Runbook search (S2-8b) --------------------------------------------------------------------
+
+
+class RunbookSearch(Protocol):
+    """knowledge/searcher.py's Searcher, or a test's stand-in."""
+
+    async def __call__(
+        self, user: Principal, question: str, *, capabilities: AbstractSet[str]
+    ) -> SearchResult: ...
+
+
+class SearchQuestion(BaseModel):
+    # Nothing but the question: how many results, and how they are ranked, are settings.
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_LENGTH)
+
+    @field_validator("question")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("the question is blank")
+        return value
+
+
+class FoundChunk(BaseModel):
+    chunk_id: str
+    path: str
+    title: str
+    heading_path: list[str]
+    content: str
+    score: float
+    vector_rank: int | None
+    text_rank: int | None
+    similarity: float | None
+
+
+class SearchAnswer(BaseModel):
+    model: str | None
+    dimensions: int | None
+    best_similarity: float | None
+    hits: list[FoundChunk]
+
+
+@router.post("/runbooks/search", dependencies=[requires("runbook.read")])
+async def search_runbooks(
+    body: SearchQuestion, request: Request, response: Response, user: SignedIn
+) -> SearchAnswer:
+    """The chunks this user may read that best answer the question, best first.
+
+    POST and not GET, though it changes nothing: a question may hold what must not be kept, and
+    a GET would put it in the URL, so in access logs and the browser's history.
+    """
+    response.headers["Cache-Control"] = "no-store"  # runbook text for one user only
+    searcher: RunbookSearch | None = request.app.state.searcher
+    if searcher is None:
+        log.error("search failed", subject=user.subject, reason="no searcher", temporary=False)
+        raise HTTPException(503, "Search unavailable")
+    loaded: LoadedPolicy = request.app.state.policy
+    # The person's own grant, as requires() checked it: row-level security reads the same one.
+    grant = effective(user, None, loaded.policy)
+    try:
+        result = await searcher(user, body.question, capabilities=grant.capabilities)
+    except SearchError as error:
+        # The reason is for us: the caller learns only whether to ask again.
+        log.error(
+            "search failed", subject=user.subject, reason=str(error), temporary=error.temporary
+        )
+        retry = {"Retry-After": str(SEARCH_RETRY_AFTER_SECONDS)} if error.temporary else None
+        raise HTTPException(503, "Search unavailable", headers=retry) from None
+    return SearchAnswer(
+        model=result.model,
+        dimensions=result.dimensions,
+        best_similarity=result.best_similarity,
+        hits=[
+            FoundChunk(
+                chunk_id=hit.chunk_id,
+                path=hit.path,
+                title=hit.title,
+                heading_path=list(hit.heading_path),
+                content=hit.content,
+                score=hit.score,
+                vector_rank=hit.vector_rank,
+                text_rank=hit.text_rank,
+                similarity=hit.similarity,
+            )
+            for hit in result.hits
+        ],
+    )

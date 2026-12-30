@@ -190,6 +190,13 @@ services:
       REMITOPS_OIDC__INTERNAL_URL: http://keycloak:8080/realms/remitops
       REMITOPS_OIDC__CLIENT_SECRET: ${REMITOPS_KEYCLOAK_BFF_SECRET:?set in .env}
       REMITOPS_OIDC__REDIRECT_URI: https://remitops.localhost/auth/callback
+      # The API embeds each question with the active model (S2-8b): the same provider, model and
+      # key as the bulk worker, which embeds the chunks. With OpenAI and no key, the API refuses
+      # to start, naming the variable; a local model (tei) needs none.
+      REMITOPS_EMBEDDINGS__OPENAI_API_KEY: ${REMITOPS_EMBEDDINGS__OPENAI_API_KEY:-}
+      REMITOPS_EMBEDDINGS__PROVIDER: ${REMITOPS_EMBEDDINGS__PROVIDER:-openai}
+      REMITOPS_EMBEDDINGS__MODEL: ${REMITOPS_EMBEDDINGS__MODEL:-text-embedding-3-small}
+      REMITOPS_EMBEDDINGS__DIMENSIONS: ${REMITOPS_EMBEDDINGS__DIMENSIONS:-1536}
     # The operator port, for health probes and debugging; users come through Traefik.
     ports: ["127.0.0.1:8001:8000"]
     depends_on:
@@ -231,8 +238,9 @@ services:
       WORKER_NAME: bulk
       # Ingestion runs here, so only this worker may write runbooks (remitops_ingest).
       REMITOPS_DB__INGEST_URL: postgresql+psycopg://remitops_ingest:${REMITOPS_BOOTSTRAP_INGEST_PASSWORD:?set in .env}@postgres:5432/postgres
-      # Embedding runs here too (S2-7b), so only this worker holds the key. Unset, the stack still
-      # starts and an embedding run fails at once, naming the variable.
+      # Embedding runs here too (S2-7b), so of the workers only this one holds the key; the API
+      # holds it to embed questions. Unset, the worker still starts and an embedding run fails at
+      # once, naming the variable.
       REMITOPS_EMBEDDINGS__OPENAI_API_KEY: ${REMITOPS_EMBEDDINGS__OPENAI_API_KEY:-}
       # The model the embed job fills (S2-7c): the active one, or one to switch to. The defaults
       # are the settings' own.
