@@ -19,13 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remitops.core.db_bootstrap import APP_ROLE, MIGRATOR_ROLE, BootstrapSettings
 from remitops.core.settings import RetrievalSettings
+from remitops.harness.guardrails import Evidence
 from remitops.identity.principal import Principal
 from remitops.knowledge.embed import RegisteredModel, embed_source
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
 from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.search import SearchError, SearchResult, search
 from remitops.knowledge.sources import Source
-from tests.fixtures.retrieval.record import GOLDEN, RUNBOOKS
+from tests.fixtures.retrieval.record import GOLDEN, RUNBOOKS, chunk_texts, sha256
 from tests.integration.conftest import APP_PASSWORD, MIGRATOR_PASSWORD, url_for
 from tests.integration.test_ingest_write import (
     COMMIT,
@@ -190,6 +191,19 @@ async def test_a_hit_carries_its_runbook_its_place_and_how_it_ranked(
     assert (result.model, result.dimensions) == ("text-embedding-3-small", 1536)
     scores = [hit.score for hit in result.hits]
     assert scores == sorted(scores, reverse=True)
+    # The hash of the text embedded for it, as ingestion stored it: the gate counts identical
+    # text in two documents once (S2-9).
+    assert {hit.content_hash for hit in result.hits} <= {sha256(text) for text in chunk_texts()}
+
+
+async def test_the_evidence_is_each_hit_s_document_text_and_similarity(
+    app_engine: AsyncEngine,
+) -> None:
+    result = await ask(app_engine, TARGET)
+
+    assert result.evidence() == [
+        Evidence(hit.document_id, hit.content_hash, hit.similarity) for hit in result.hits
+    ]
 
 
 async def test_the_question_is_embedded_once_as_a_query(app_engine: AsyncEngine) -> None:
