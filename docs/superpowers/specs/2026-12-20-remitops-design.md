@@ -296,23 +296,25 @@ The reasons for this design, and the alternatives, are in ADR-0006. The cache Re
 | Key | Value | TTL |
 |---|---|---|
 | `emb:{model_id}:{model_revision}:{sha256(text)}` | embedding vector | 30 days |
-| `ret:v2:{corpus_gen}:{model_id}:{retrieval_cfg_hash}:{acl_fp}:{sha256(normalized_query)}` | ranked chunk IDs with vector similarity and fused score | 10 min |
+| `ret:v1:{corpus_gen}:{model_id}:{retrieval_cfg_hash}:{acl_fp}:{sha256(normalized_query)}` (S2-11, `knowledge/retrieval_cache.py`) | per hit the chunk ID, fused score, both ranks and the similarity; the best similarity and both candidate counts. No chunk text, path, title or question | 10 min |
 
 Key parts:
 
 | Part | Source | Changes when |
 |---|---|---|
 | `corpus_gen` | `corpus_state.generation`, read in the same transaction as the search (§8) | any document, chunk, ACL or active-embedding change |
-| `model_id`, `model_revision` | `embedding_models` registry row of the active model, not the configured name | the active embedding model changes or a model revision is pinned |
-| `retrieval_cfg_hash` | sha256 of chunker version, `top_k`, `k_candidates`, `rrf_k`, `rrf_weights`, `min_relevance`, `min_sources` | retrieval or chunking settings change |
-| `acl_fp` | sha256 of policy version + sorted roles + sorted teams | the user's roles or teams change, or the policy changes |
+| `model_id` | the `embedding_models` registry row ID of the active model, not the configured name; a new revision is a new row | the active embedding model changes or a model revision is pinned |
+| `retrieval_cfg_hash` | sha256 of `top_k`, `k_candidates`, `rrf_k`, both weights and `RANKING_CODE`, raised whenever the search's SQL or fusion ranks differently. Not the evidence gate's `min_relevance` and `min_sources`: the gate is never cached, it weighs the reloaded hits on every request, so a new threshold applies at once. Not the chunker version: re-chunking rewrites chunks, which moves `corpus_gen` | the ranking settings or code change |
+| `acl_fp` | sha256 of policy version + subject + sorted roles + sorted teams. The subject is there because an access entry may name one person: two people with the same roles and teams may read different runbooks, and one's ranking would leave out the other's own | the user, their roles or teams, or the policy change |
+| `sha256(normalized_query)` | the question as searched: redacted, spaces trimmed and collapsed, case kept. The same text is embedded and matched, so the key describes exactly what was searched, and a new redaction version makes a new key; neither the question nor this hash of the raw question reaches Redis | the question changes |
 
 **Read path**
 
-1. Open the transaction, set the RLS settings, `SELECT generation FROM corpus_state`.
-2. Build the key and `GET` it.
-3. On a hit, load the chunks by ID. RLS applies, so a chunk the user can no longer read is simply not returned. The evidence gate runs on what comes back.
-4. On a miss, run the hybrid search and `SET` the key with its TTL.
+1. Open the first transaction as the user, read the active model, `SELECT generation FROM corpus_state` and the model's registry ID.
+2. Build the key and `GET` it, before any model call.
+3. On a hit, embed nothing: open the second transaction, check the active model is still the same, and load the chunks by ID. RLS applies, so a chunk the user can no longer read, or that is gone, is simply not returned, and nothing takes its place; the rest keep the cached order and ranks. The evidence gate runs on what comes back.
+4. On a miss, embed the question, open the second transaction, read the generation again, run the hybrid search and `SET` the result under that generation with its TTL.
+5. If Redis fails or takes longer than 0.5 s, the search goes on without it, from Postgres: a warning names the operation and the error type, and the `search` log line says `cache=unavailable`. A 503 never comes from the cache alone.
 
 Because the generation and the search are read in one transaction, they describe the same snapshot. A result computed from newer data can at worst be stored under an older key, which nobody reads any more.
 

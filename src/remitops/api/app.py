@@ -33,6 +33,7 @@ from remitops.core.settings import Settings, get_settings
 from remitops.core.telemetry import build_tracer_provider, drop_query_string
 from remitops.harness.policy_file import load_policy
 from remitops.harness.redaction import load_redactor
+from remitops.knowledge.retrieval_cache import RetrievalCache
 from remitops.knowledge.searcher import QueryProviders, Searcher
 
 
@@ -80,6 +81,7 @@ def create_app(
                 provider_kind=settings.embeddings.provider,
                 redactor=load_redactor(settings.redaction_path),
                 settings=settings.retrieval,
+                cache=RetrievalCache(resources.redis_cache),  # IDs only, read again under RLS
             )
         else:
             app.state.checks = dict(checks)
