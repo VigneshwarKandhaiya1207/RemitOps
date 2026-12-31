@@ -54,12 +54,17 @@ class Searcher:
 
     def __init__(self, answer: SearchResult | Exception = FOUND) -> None:
         self.answer = answer
-        self.calls: list[tuple[Principal, str, AbstractSet[str]]] = []
+        self.calls: list[tuple[Principal, str, AbstractSet[str], str]] = []
 
     async def __call__(
-        self, user: Principal, question: str, *, capabilities: AbstractSet[str]
+        self,
+        user: Principal,
+        question: str,
+        *,
+        capabilities: AbstractSet[str],
+        policy_version: str,
     ) -> SearchResult:
-        self.calls.append((user, question, capabilities))
+        self.calls.append((user, question, capabilities, policy_version))
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -137,10 +142,12 @@ async def test_the_search_gets_the_question_as_sent_and_the_policy_s_grant(
 
     await site.ask({"question": QUESTION})
 
-    [(user, question, capabilities)] = searcher.calls
+    [(user, question, capabilities, policy_version)] = searcher.calls
     assert user == person
     assert question == QUESTION
     assert set(capabilities) == CAPABILITIES["viewer"] | CAPABILITIES["auditor"]
+    # Part of the retrieval cache's key: a new policy makes every older entry unreachable.
+    assert policy_version == site.app.state.policy.policy.version
 
 
 async def test_nothing_found_is_an_empty_list(settings: Settings) -> None:

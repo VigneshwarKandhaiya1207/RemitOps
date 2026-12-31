@@ -96,7 +96,12 @@ class RunbookSearch(Protocol):
     """knowledge/searcher.py's Searcher, or a test's stand-in."""
 
     async def __call__(
-        self, user: Principal, question: str, *, capabilities: AbstractSet[str]
+        self,
+        user: Principal,
+        question: str,
+        *,
+        capabilities: AbstractSet[str],
+        policy_version: str,  # part of the retrieval cache's key (S2-11)
     ) -> SearchResult: ...
 
 
@@ -160,7 +165,12 @@ async def search_runbooks(
     # The person's own grant, as requires() checked it: row-level security reads the same one.
     grant = effective(user, None, loaded.policy)
     try:
-        result = await searcher(user, body.question, capabilities=grant.capabilities)
+        result = await searcher(
+            user,
+            body.question,
+            capabilities=grant.capabilities,
+            policy_version=grant.policy_version,
+        )
     except SearchError as error:
         # The reason is for us: the caller learns only whether to ask again.
         log.error(

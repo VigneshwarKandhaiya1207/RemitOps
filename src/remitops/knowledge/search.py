@@ -31,11 +31,25 @@ Full text matches any of the question's words (each stemmed, stop words dropped)
 ts_rank_cd, headings weighing more than content (migration 0009). A list weighted 0 is not
 searched: with the vector list off, no question is embedded at all.
 
-The log line `search` holds counts and the model, never the question.
+With a retrieval cache (S2-11, retrieval_cache.py), the first transaction also reads the corpus
+generation and the active model's registry ID, and the cache is asked for that key before any
+model call. On a hit nothing is embedded: the second transaction loads the cached chunk IDs as
+the user, under row-level security, in the cached order. A chunk the user may no longer read, or
+that is gone, is left out, and nothing takes its place. On a miss the second transaction reads
+the generation again, and the result is stored under that one: the key and the result describe
+the same snapshot (ADR-0006, decision 4). Without Redis the search goes on as without a cache.
+
+The question searched, embedded and matched is the redacted text with its spaces trimmed and
+collapsed, as the cache's key names it.
+
+The log line `search` holds counts, the model and the cache's part (hit, miss, unavailable or
+off), never the question.
 """
 
+import contextlib
 import math
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -53,6 +67,13 @@ from remitops.harness.guardrails import Evidence
 from remitops.harness.redaction import Redactor
 from remitops.knowledge.embed import RegisteredModel
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
+from remitops.knowledge.retrieval_cache import (
+    Cached,
+    CacheUnavailable,
+    RetrievalCache,
+    key,
+    normalized,
+)
 from remitops.knowledge.vector_tables import checked
 
 READ = "runbook.read"
@@ -161,6 +182,17 @@ _ACTIVE = text(
     "SELECT provider, model, revision, dimensions, table_name, is_active"
     " FROM remitops.embedding_models WHERE is_active"
 )
+_CACHE_STATE = text(
+    "SELECT (SELECT generation FROM remitops.corpus_state),"
+    " (SELECT id::text FROM remitops.embedding_models WHERE is_active)"
+)
+# A cache hit's chunks, read again as the user: row-level security filters each one.
+_BY_ID = text(
+    "SELECT c.id::text, c.document_id::text, d.path, d.title, c.ordinal, c.heading_path,"
+    " c.content, c.content_hash"
+    " FROM remitops.chunks c JOIN remitops.documents d ON d.id = c.document_id"
+    " WHERE c.id = ANY(CAST(:ids AS uuid[]))"
+)
 _ITERATIVE = text(
     "SELECT set_config('hnsw.iterative_scan', 'strict_order', true),"
     " set_config('hnsw.ef_search', :ef_search, true)"
@@ -216,12 +248,21 @@ async def search(
     provider_kind: str,
     redactor: Redactor,
     settings: RetrievalSettings,
+    cache: RetrievalCache | None = None,
+    policy_version: str | None = None,
 ) -> SearchResult:
-    """The chunks the user may read that best answer the question, best first."""
+    """The chunks the user may read that best answer the question, best first.
+
+    With a cache, policy_version is required: it is part of who is asking.
+    """
+    if cache is not None and policy_version is None:
+        raise ValueError("a cached search needs the policy version")
+    # The cache, and the policy version its keys hold, or neither.
+    caching = (cache, policy_version) if cache is not None and policy_version is not None else None
     if READ not in capabilities or not question.strip():
         return NOTHING
     started = time.monotonic()
-    words = redactor.redact(question).text
+    words = normalized(redactor.redact(question).text)
 
     try:
         async with as_user(
@@ -231,11 +272,25 @@ async def search(
             statement_timeout_ms=settings.statement_timeout_ms,
         ) as connection:
             active = await _active(connection)
+            state = await _cache_state(connection) if caching is not None else None
     except DBAPIError as error:
         raise _database_error(error) from error
     if active is None:
         raise SearchError("no embedding model is active")
     table = checked(active.table)
+
+    part = "off"
+    if caching is not None and state is not None:
+        try:
+            cached = await caching[0].get(_key(state, settings, user, caching[1], words))
+        except CacheUnavailable:
+            cached, part = None, "unavailable"
+        else:
+            part = "hit" if cached is not None else "miss"
+        if cached is not None:
+            result = await _reload(engine, user, capabilities, settings, active, cached)
+            _log(user, result, part, started)
+            return result
 
     vector: str | None = None
     if settings.weight_vector > 0:
@@ -265,6 +320,8 @@ async def search(
                     "the active embedding model was switched during the search: ask again",
                     temporary=True,
                 )
+            if caching is not None:
+                state = await _cache_state(connection)
             await connection.execute(_ITERATIVE, {"ef_search": str(settings.k_candidates)})
             rows = (
                 await connection.execute(
@@ -302,16 +359,115 @@ async def search(
         vector_candidates=len(vector_ranked),
         text_candidates=len(text_ranked),
     )
+    if caching is not None and state is not None and part == "miss":
+        # Under the generation read with the search: the key and the result are one snapshot.
+        where = _key(state, settings, user, caching[1], words)
+        with contextlib.suppress(CacheUnavailable):  # warned in the cache; the answer stands
+            await caching[0].put(where, Cached.of(result))
+    _log(user, result, part, started)
+    return result
+
+
+async def _cache_state(connection: AsyncConnection) -> tuple[int, str] | None:
+    """The corpus generation and the active model's registry ID, or None with no active model."""
+    row = (await connection.execute(_CACHE_STATE)).first()
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    return int(row[0]), str(row[1])
+
+
+def _key(
+    state: tuple[int, str],
+    settings: RetrievalSettings,
+    user: Asker,
+    policy_version: str,
+    words: str,
+) -> str:
+    generation, model_id = state
+    return key(
+        generation=generation,
+        model_id=model_id,
+        settings=settings,
+        user=user,
+        policy_version=policy_version,
+        question=words,
+    )
+
+
+async def _reload(
+    engine: AsyncEngine,
+    user: Asker,
+    capabilities: AbstractSet[str],
+    settings: RetrievalSettings,
+    active: RegisteredModel,
+    cached: Cached,
+) -> SearchResult:
+    """A cache hit, its chunks read again as the user, in the cached order."""
+    # Only an ID that can name a chunk is asked for; any other names none.
+    ids = [hit.chunk_id for hit in cached.hits if _is_uuid(hit.chunk_id)]
+    try:
+        async with as_user(
+            engine,
+            user,
+            capabilities=capabilities,
+            statement_timeout_ms=settings.statement_timeout_ms,
+        ) as connection:
+            if await _active(connection) != active:
+                raise SearchError(
+                    "the active embedding model was switched during the search: ask again",
+                    temporary=True,
+                )
+            rows = (await connection.execute(_BY_ID, {"ids": ids})).all() if ids else []
+    except DBAPIError as error:
+        raise _database_error(error) from error
+    readable = {row[0]: row for row in rows}
+    hits = tuple(
+        Hit(
+            chunk_id=hit.chunk_id,
+            document_id=readable[hit.chunk_id][1],
+            path=readable[hit.chunk_id][2],
+            title=readable[hit.chunk_id][3],
+            ordinal=readable[hit.chunk_id][4],
+            heading_path=tuple(readable[hit.chunk_id][5]),
+            content=readable[hit.chunk_id][6],
+            content_hash=readable[hit.chunk_id][7],
+            score=hit.score,
+            vector_rank=hit.vector_rank,
+            text_rank=hit.text_rank,
+            similarity=hit.similarity,
+        )
+        for hit in cached.hits
+        if hit.chunk_id in readable
+    )
+    return SearchResult(
+        hits=hits,
+        model=active.model,
+        dimensions=active.dimensions,
+        best_similarity=cached.best_similarity,
+        vector_candidates=cached.vector_candidates,
+        text_candidates=cached.text_candidates,
+    )
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _log(user: Asker, result: SearchResult, part: str, started: float) -> None:
     log.info(
         "search",
         subject=user.subject,
         model=result.model,
+        cache=part,
         vector_candidates=result.vector_candidates,
         text_candidates=result.text_candidates,
-        hits=len(hits),
+        hits=len(result.hits),
         milliseconds=round((time.monotonic() - started) * 1000),
     )
-    return result
 
 
 def _hit(row: Any, score: float) -> Hit:

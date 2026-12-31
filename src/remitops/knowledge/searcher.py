@@ -26,6 +26,7 @@ from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.harness.redaction import Redactor
 from remitops.knowledge.embed import RegisteredModel
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider, open_provider
+from remitops.knowledge.retrieval_cache import RetrievalCache
 from remitops.knowledge.search import SearchError, SearchResult, query_settings, search
 
 Opener = Callable[[EmbeddingSettings, httpx2.AsyncClient], Awaitable[EmbeddingProvider]]
@@ -85,9 +86,15 @@ class Searcher:
     provider_kind: str
     redactor: Redactor
     settings: RetrievalSettings
+    cache: RetrievalCache | None = None  # the cache's own Redis (S2-11)
 
     async def __call__(
-        self, user: Asker, question: str, *, capabilities: AbstractSet[str]
+        self,
+        user: Asker,
+        question: str,
+        *,
+        capabilities: AbstractSet[str],
+        policy_version: str,
     ) -> SearchResult:
         return await search(
             self.engine,
@@ -98,4 +105,6 @@ class Searcher:
             provider_kind=self.provider_kind,
             redactor=self.redactor,
             settings=self.settings,
+            cache=self.cache,
+            policy_version=policy_version,
         )
