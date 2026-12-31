@@ -28,11 +28,13 @@ check_fits() refuses, before any text is sent, a model whose input limit cannot 
 chunk the chunker can make.
 """
 
+import asyncio
 import math
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol
 
 import httpx2
+import structlog
 
 from remitops.core.settings import (
     OPENAI_EMBEDDING_MODELS,
@@ -46,6 +48,11 @@ type Vector = tuple[float, ...]
 OPENAI_URL = "https://api.openai.com/v1"
 OPENAI_MAX_INPUT_TOKENS = 8192  # per input, for every text-embedding-3 model
 TEMPORARY_STATUSES = frozenset({429, 500, 502, 503, 504})
+# A request whose connection was refused or dropped while connecting is sent once more, after this
+# pause (S2-9b): no byte of it reached the server, so the text cannot be sent or billed twice.
+CONNECT_RETRY_PAUSE_SECONDS = 0.5
+
+log = structlog.get_logger(__name__)
 # What TEI answers for an input over the model's limit when truncation is off. It answers the
 # same for a batch larger than it takes, which batch_size and the server's own limit rule out.
 _TOO_LONG = 413
@@ -253,14 +260,28 @@ async def _send(
 ) -> httpx2.Response | None:
     """One request: no redirects, a timeout, and anything but 200 an EmbeddingError.
 
+    A ConnectError, which means nothing was sent, is tried once more after a fixed pause. Nothing
+    else is: after a timeout, or an error while sending or reading, the server may have the text,
+    and an answer is the server's own. Those stay temporary errors, for the caller to rerun.
+
     With refused_too_long, TEI's answer for an input over the limit returns None instead.
     """
-    try:
-        response = await http.request(
-            method, url, json=body, headers=headers, timeout=wait, follow_redirects=False
-        )
-    except httpx2.TransportError as error:  # timeouts and lost connections
-        raise EmbeddingError(f"{method} {url}: {type(error).__name__}", temporary=True) from error
+    for attempt in (1, 2):
+        try:
+            response = await http.request(
+                method, url, json=body, headers=headers, timeout=wait, follow_redirects=False
+            )
+            break
+        except httpx2.ConnectError as error:
+            if attempt == 2:
+                raise _lost(method, url, error) from error
+            # The endpoint only: never the body, the headers (the key) or a query string.
+            log.warning(
+                "embedding request retried", method=method, url=_endpoint(url), error="ConnectError"
+            )
+            await _pause(CONNECT_RETRY_PAUSE_SECONDS)
+        except httpx2.TransportError as error:  # timeouts, and failures once connected
+            raise _lost(method, url, error) from error
     status = response.status_code
     if refused_too_long and status == _TOO_LONG:
         return None
@@ -270,6 +291,21 @@ async def _send(
             f"{method} {url} answered {status}", temporary=status in TEMPORARY_STATUSES
         )
     return response
+
+
+def _lost(method: str, url: str, error: Exception) -> EmbeddingError:
+    return EmbeddingError(f"{method} {url}: {type(error).__name__}", temporary=True)
+
+
+def _endpoint(url: str) -> str:
+    """The URL without user, password or query string, for the log."""
+    parsed = httpx2.URL(url)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.host}{port}{parsed.path}"
+
+
+async def _pause(seconds: float) -> None:
+    await asyncio.sleep(seconds)
 
 
 def _json(response: httpx2.Response | None) -> Any:
