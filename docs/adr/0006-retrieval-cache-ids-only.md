@@ -22,7 +22,7 @@ A retrieval cache is also an easy way to break the permission model:
 4. **The generation and the search are read in one transaction**, so they describe the same snapshot. A result computed from newer data can at worst be stored under an older key, which nobody reads any more.
 5. **Every cache hit is read again from Postgres under row-level security.** The chunks are loaded by ID as the user; a chunk that was deleted, or that the user may no longer read, is simply not returned, **even before the new generation is visible.** The evidence gate then runs on what came back.
 6. **Generated answers are never cached.** An answer contains content, so it could outlive a permission change, and chat answers depend on live telemetry. Provider-side prompt caching is allowed, because it is keyed by the exact prompt the user is already entitled to send.
-7. **The embedding cache** (`emb:{model_id}:{model_revision}:{sha256(text)}`, 30 days) is never invalidated: an embedding is a pure function of model, revision and text.
+7. **The embedding cache** (`emb:{model_id}:{model_revision}:{sha256(text)}`, 30 days) is never invalidated: an embedding is a pure function of model, revision and text. As built (S2-12): `emb:v1:{sha256(provider, model, revision, dimensions)}:{purpose}:{sha256(text)}`, since a local model embeds a question and a document differently, and the vector depends on what the provider serves rather than on a registry row.
 
 ## Consequences
 

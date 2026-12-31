@@ -19,12 +19,14 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 import httpx2
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from remitops.core.db import Asker
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.harness.redaction import Redactor
 from remitops.knowledge.embed import RegisteredModel
+from remitops.knowledge.embedding_cache import CachedEmbeddings
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider, open_provider
 from remitops.knowledge.retrieval_cache import RetrievalCache
 from remitops.knowledge.search import SearchError, SearchResult, query_settings, search
@@ -42,10 +44,12 @@ class QueryProviders:
         http: httpx2.AsyncClient,
         *,
         opener: Opener = open_provider,
+        cache: Redis | None = None,  # the cache's own Redis: each question embedded once (S2-12)
     ) -> None:
         self._embeddings = embeddings
         self._http = http
         self._opener = opener
+        self._cache = cache
         self._open: dict[_Key, EmbeddingProvider] = {}
         # One opening at a time: simultaneous first searches open one provider, not several.
         self._lock = asyncio.Lock()
@@ -75,6 +79,10 @@ class QueryProviders:
                         f"the embedding provider could not be opened: {error}",
                         temporary=error.temporary,
                     ) from error
+                if self._cache is not None:
+                    provider = CachedEmbeddings(
+                        provider, self._cache, provider_kind=active.provider
+                    )
                 self._open[key] = provider
         return provider
 

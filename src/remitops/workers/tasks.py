@@ -19,11 +19,13 @@ import asyncio
 import httpx2
 import structlog
 from celery import Celery
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from remitops.core.settings import get_settings
 from remitops.knowledge.embed import EmbedSummary, embed_source
+from remitops.knowledge.embedding_cache import CachedEmbeddings
 from remitops.knowledge.embeddings import check_fits, open_provider
 from remitops.knowledge.ingest import Summary, ingest, load_source
 from remitops.knowledge.preparation import preparer
@@ -32,6 +34,7 @@ INGEST_SOURCE = "knowledge.ingest_source"
 EMBED_SOURCE = "knowledge.embed_source"
 BULK = "bulk"
 CONNECT_TIMEOUT_SECONDS = 10
+CACHE_TIMEOUT_SECONDS = 3  # the cache's client; each GET or SET has its own, shorter, limit
 
 log = structlog.get_logger(__name__)
 
@@ -59,8 +62,11 @@ async def run(source_name: str) -> Summary:
         await engine.dispose()
 
 
-async def embed(source_name: str) -> EmbedSummary:
-    """One embedding run, with an engine, a client and a provider of its own."""
+async def embed(source_name: str) -> tuple[EmbedSummary, int]:
+    """One embedding run, with an engine, a client, a provider and a cache client of its own.
+
+    Returns the summary and how many texts came from the embedding cache (S2-12).
+    """
     settings = get_settings()
     load_source(settings.sources_path, source_name)  # a name the sources file declares
     engine = create_async_engine(
@@ -68,25 +74,33 @@ async def embed(source_name: str) -> EmbedSummary:
         poolclass=NullPool,
         connect_args={"prepare_threshold": None, "connect_timeout": CONNECT_TIMEOUT_SECONDS},
     )
+    cache = Redis.from_url(
+        settings.redis.cache_url.get_secret_value(),
+        socket_timeout=CACHE_TIMEOUT_SECONDS,
+        socket_connect_timeout=CACHE_TIMEOUT_SECONDS,
+    )
     try:
         # The provider sets the timeout and "no redirects" on every request.
         async with httpx2.AsyncClient() as http:
             provider = await open_provider(settings.embeddings, http)
             # Before any text is sent: a model that cannot hold the largest chunk is refused.
             check_fits(provider.max_input_tokens, settings.knowledge)
-            return await embed_source(
+            cached = CachedEmbeddings(provider, cache, provider_kind=settings.embeddings.provider)
+            summary = await embed_source(
                 source_name,
                 engine,
-                provider,
+                cached,
                 provider_kind=settings.embeddings.provider,
                 max_texts=settings.embeddings.max_texts_per_run,
             )
+            return summary, cached.cached
     finally:
+        await cache.aclose()
         await engine.dispose()
 
 
 def embed_source_task(source_name: str) -> None:
-    summary = asyncio.run(embed(source_name))
+    summary, from_cache = asyncio.run(embed(source_name))
     log.info(
         "source_embedded",
         source=summary.source_name,
@@ -94,6 +108,7 @@ def embed_source_task(source_name: str) -> None:
         dimensions=summary.dimensions,
         active=summary.active,
         embedded=summary.embedded,
+        from_cache=from_cache,  # of the texts embedded, how many the model was not sent
         too_long=summary.too_long,
         already=summary.already,
     )

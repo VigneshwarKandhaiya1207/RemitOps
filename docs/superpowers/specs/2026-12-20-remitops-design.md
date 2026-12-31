@@ -295,7 +295,7 @@ The reasons for this design, and the alternatives, are in ADR-0006. The cache Re
 
 | Key | Value | TTL |
 |---|---|---|
-| `emb:{model_id}:{model_revision}:{sha256(text)}` | embedding vector | 30 days |
+| `emb:v1:{sha256(provider, model, revision, dimensions)}:{purpose}:{sha256(text)}` (S2-12, `knowledge/embedding_cache.py`) | the vector as little-endian 32-bit floats, the precision pgvector stores | 30 days |
 | `ret:v1:{corpus_gen}:{model_id}:{retrieval_cfg_hash}:{acl_fp}:{sha256(normalized_query)}` (S2-11, `knowledge/retrieval_cache.py`) | per hit the chunk ID, fused score, both ranks and the similarity; the best similarity and both candidate counts. No chunk text, path, title or question | 10 min |
 
 Key parts:
@@ -329,7 +329,7 @@ Because the generation and the search are read in one transaction, they describe
 | Retrieval or chunker settings change | New `retrieval_cfg_hash`. |
 | Anything missed | The 10-minute TTL is a backstop, not the main mechanism. |
 
-Embedding cache entries are never invalidated: an embedding is a pure function of model, revision and text. They expire by TTL and LRU.
+Embedding cache entries are never invalidated: an embedding is a pure function of what serves it, the purpose and the text. They expire by TTL and LRU. The purpose is in the key because a local model prefixes a question and a document differently; the model is what the provider serves rather than a registry row, because the vector depends on nothing else and the embed job does not read the row's ID. `CachedEmbeddings` wraps any provider, for the search's questions (`QueryProviders`) and the embed job's documents: one `MGET` for a call's texts, only the texts not held sent to the provider, once each and in one call, every vector returned as 32-bit floats whether sent or not, so a text answers the same either way. A text refused as too long is not kept. Without Redis, every text goes to the provider, with a warning naming only the operation and the error type. Each call logs counts (`embeddings`: purpose, texts, cached, sent), and `source_embedded` gains `from_cache`. Questions are cached too, redacted as they are embedded. Research shows an embedding can be partly inverted to text, so whoever can read the cache Redis could approximate users' redacted questions for 30 days; that Redis is reachable only inside the deployment and from this machine.
 
 **No LLM response cache.** A cached answer holds content, so it could outlive a permission change, and chat answers depend on live telemetry that goes stale within minutes. Answers are always generated fresh. Provider-side prompt caching is allowed, because it is keyed by the exact prompt the user is already entitled to send; `llm_calls.cache_hit` records it.
 
