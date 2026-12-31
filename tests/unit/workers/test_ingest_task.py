@@ -151,11 +151,11 @@ def test_the_embedding_task_embeds_the_source_it_names_and_logs_the_counts(
 ) -> None:
     started: list[str] = []
 
-    async def embed(source_name: str) -> EmbedSummary:
+    async def embed(source_name: str) -> tuple[EmbedSummary, int]:
         started.append(source_name)
         # Filling a model before a switch (S2-7c): the log names which table, and that it is
         # not the one search reads yet.
-        return EmbedSummary(
+        summary = EmbedSummary(
             source_name,
             "text-embedding-3-large",
             embedded=12,
@@ -164,6 +164,7 @@ def test_the_embedding_task_embeds_the_source_it_names_and_logs_the_counts(
             dimensions=1536,
             active=False,
         )
+        return summary, 5  # 5 of the 12 from the embedding cache (S2-12)
 
     monkeypatch.setattr(tasks, "embed", embed)
 
@@ -178,6 +179,7 @@ def test_the_embedding_task_embeds_the_source_it_names_and_logs_the_counts(
         "dimensions": 1536,
         "active": False,
         "embedded": 12,
+        "from_cache": 5,
         "too_long": 1,
         "already": 300,
         "log_level": "info",

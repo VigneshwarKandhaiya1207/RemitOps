@@ -77,7 +77,7 @@ def create_app(
             )
             app.state.searcher = searcher or Searcher(
                 engine=resources.engine,  # remitops_app: every row under row-level security
-                provider_for=QueryProviders(settings.embeddings, http),
+                provider_for=QueryProviders(settings.embeddings, http, cache=resources.redis_cache),
                 provider_kind=settings.embeddings.provider,
                 redactor=load_redactor(settings.redaction_path),
                 settings=settings.retrieval,
