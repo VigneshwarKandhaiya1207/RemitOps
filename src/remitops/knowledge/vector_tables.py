@@ -11,6 +11,9 @@ tests/integration/test_switch_model.py checks column for column and rule for rul
   every one; the ingest role may add and remove vectors but never update one, and the
   application may only read.
 
+counted() adds the triggers that move the corpus generation (S2-10), for create()'s tables and the
+other tables a search reads; drop() removes them with the table.
+
 Migrations that use these keep their result, so the statements are never changed in place: a
 different table needs a new function.
 """
@@ -69,6 +72,29 @@ def create(table: str, dimensions: int) -> tuple[str, ...]:
         # The baseline's default privileges gave the application every right on the table.
         f"REVOKE INSERT, UPDATE, DELETE ON remitops.{table} FROM remitops_app",
         f"GRANT SELECT, INSERT, DELETE ON remitops.{table} TO remitops_ingest",
+    )
+
+
+# The tables other than the vectors tables that a search result depends on (S2-10).
+COUNTED_TABLES = ("documents", "document_acl", "chunks", "embedding_models")
+GENERATION_BUMP = "remitops.corpus_generation_bump()"  # migration 0015
+
+
+def counted(table: str) -> tuple[str, ...]:
+    """The statements that make every change to the table move the corpus generation (S2-10).
+
+    Three statement-level triggers, one per event, as a trigger with a transition table may have
+    only one. Each passes the rows its statement changed as `changed`, and the function moves the
+    generation by one only if there are any. A migration that makes a vectors table with create()
+    runs these after it. The names end in at most 11 characters, as MAX_TABLE_NAME allows.
+    """
+    if table not in COUNTED_TABLES:
+        checked(table)
+    return tuple(
+        f"CREATE TRIGGER {table}_gen_{event.lower()} AFTER {event} ON remitops.{table}"
+        f" REFERENCING {kept} TABLE AS changed"
+        f" FOR EACH STATEMENT EXECUTE FUNCTION {GENERATION_BUMP}"
+        for event, kept in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD"))
     )
 
 
