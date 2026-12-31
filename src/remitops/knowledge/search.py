@@ -65,6 +65,7 @@ from remitops.core.db_errors import sqlstate, temporary
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.harness.guardrails import Evidence
 from remitops.harness.redaction import Redactor
+from remitops.knowledge.cache_metrics import Lookup, count_dropped, count_lookup
 from remitops.knowledge.embed import RegisteredModel
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
 from remitops.knowledge.retrieval_cache import (
@@ -281,12 +282,15 @@ async def search(
 
     part = "off"
     if caching is not None and state is not None:
+        lookup: Lookup
         try:
             cached = await caching[0].get(_key(state, settings, user, caching[1], words))
         except CacheUnavailable:
-            cached, part = None, "unavailable"
+            cached, lookup = None, "unavailable"
         else:
-            part = "hit" if cached is not None else "miss"
+            lookup = "hit" if cached is not None else "miss"
+        count_lookup(lookup)
+        part = lookup
         if cached is not None:
             result = await _reload(engine, user, capabilities, settings, active, cached)
             _log(user, result, part, started)
@@ -439,6 +443,8 @@ async def _reload(
         for hit in cached.hits
         if hit.chunk_id in readable
     )
+    # Withdrawn from this user, gone, or never a chunk: counted, never named.
+    count_dropped(len(cached.hits) - len(hits))
     return SearchResult(
         hits=hits,
         model=active.model,

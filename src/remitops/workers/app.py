@@ -33,6 +33,7 @@ from kombu.entity import Exchange, Queue
 from redis import Redis
 
 from remitops.core.settings import WorkerSettings
+from remitops.workers.metrics import connect as connect_metrics
 
 QUEUES = ("urgent", "normal", "bulk")
 DEFAULT_QUEUE = "normal"
@@ -166,6 +167,8 @@ def create_celery(broker_url: str, settings: WorkerSettings) -> Celery:
         result_backend=None,
         worker_hijack_root_logger=False,
     )
+    # Each worker process counts with its own meter provider (metrics.py).
+    connect_metrics()
     return app
 
 

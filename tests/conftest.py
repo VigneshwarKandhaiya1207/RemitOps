@@ -5,6 +5,9 @@ import sys
 from collections.abc import Callable, Mapping
 
 import pytest
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import SecretStr
 
 from remitops.core.settings import (
@@ -14,6 +17,14 @@ from remitops.core.settings import (
     Settings,
     TelemetrySettings,
 )
+
+
+@pytest.fixture(scope="session")
+def metric_reader() -> InMemoryMetricReader:
+    """The process's one meter provider, read in memory (tests/metrics.py)."""
+    reader = InMemoryMetricReader()
+    metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+    return reader
 
 
 @pytest.fixture

@@ -1,4 +1,5 @@
-# Observability overlay: traces from the API, through the OpenTelemetry Collector, into Jaeger.
+# Observability overlay: traces from the API, through the OpenTelemetry Collector, into Jaeger;
+# metrics from the API and the workers into the Collector (S2-13b).
 #
 #   docker compose -f infra/compose.yaml -f infra/compose.observability.yaml --env-file .env up -d
 #
@@ -56,6 +57,23 @@ services:
     environment:
       REMITOPS_TELEMETRY__ENABLED: "true"
       REMITOPS_TELEMETRY__OTLP_ENDPOINT: http://otel-collector:4317
+    depends_on:
+      otel-collector: { condition: service_started }
+
+  # The workers send metrics only, each process on its own (workers/metrics.py), named apart.
+  worker:
+    environment:
+      REMITOPS_TELEMETRY__ENABLED: "true"
+      REMITOPS_TELEMETRY__OTLP_ENDPOINT: http://otel-collector:4317
+      REMITOPS_TELEMETRY__SERVICE_NAME: remitops-worker
+    depends_on:
+      otel-collector: { condition: service_started }
+
+  worker-bulk:
+    environment:
+      REMITOPS_TELEMETRY__ENABLED: "true"
+      REMITOPS_TELEMETRY__OTLP_ENDPOINT: http://otel-collector:4317
+      REMITOPS_TELEMETRY__SERVICE_NAME: remitops-worker-bulk
     depends_on:
       otel-collector: { condition: service_started }
 
