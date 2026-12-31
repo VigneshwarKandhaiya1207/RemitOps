@@ -33,6 +33,7 @@ import structlog
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from remitops.knowledge.cache_metrics import Operation, count_texts, count_unavailable
 from remitops.knowledge.embeddings import EmbeddingProvider, Purpose, Vector
 
 FORMAT = 1
@@ -120,6 +121,7 @@ class CachedEmbeddings:
         cached = len(texts) - len([text for text in texts if text in missing])
         self.cached += cached
         self.sent += len(missing)
+        count_texts(purpose, cached=cached, sent=len(missing))
         log.info("embeddings", purpose=purpose, texts=len(texts), cached=cached, sent=len(missing))
         return [found[text] for text in texts]
 
@@ -160,6 +162,7 @@ class CachedEmbeddings:
             _unavailable("set", error)
 
 
-def _unavailable(operation: str, error: Exception) -> None:
+def _unavailable(operation: Operation, error: Exception) -> None:
     # The type only: the client's message may hold the address.
     log.warning("embedding cache unavailable", operation=operation, error=type(error).__name__)
+    count_unavailable("embedding", operation)

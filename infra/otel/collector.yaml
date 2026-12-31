@@ -1,4 +1,6 @@
-# OpenTelemetry Collector: receives the API's spans over OTLP and forwards them to Jaeger.
+# OpenTelemetry Collector: receives the API's spans over OTLP and forwards them to Jaeger, and
+# the API's and the workers' metrics (S2-13b), which it writes to its own log for now: Prometheus
+# takes them in S2-13c.
 #
 # The core distribution holds only what this needs (OTLP in, memory limiter, batch, OTLP out).
 # Applications talk to the Collector, never to Jaeger directly, so the trace backend can change
@@ -27,6 +29,10 @@ exporters:
     tls:
       # Plain gRPC on the private Compose network; TLS arrives with the edge in Sprint 1.
       insecure: true
+  # Each counter's points, with their labels, in the Collector's log (docker logs). No label
+  # holds a person, a question or a document (knowledge/cache_metrics.py).
+  debug:
+    verbosity: detailed
 
 service:
   pipelines:
@@ -34,3 +40,7 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [otlp_grpc/jaeger]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 import httpx2
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 
 from remitops import __version__
@@ -30,7 +31,7 @@ from remitops.audit.log import AuditTrail, DatabaseAuditTrail
 from remitops.core.logging import configure_logging
 from remitops.core.resources import Check, Resources
 from remitops.core.settings import Settings, get_settings
-from remitops.core.telemetry import build_tracer_provider, drop_query_string
+from remitops.core.telemetry import build_tracer_provider, drop_query_string, start_metrics
 from remitops.harness.policy_file import load_policy
 from remitops.harness.redaction import load_redactor
 from remitops.knowledge.retrieval_cache import RetrievalCache
@@ -67,7 +68,10 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         resources: Resources | None = None
         http: httpx2.AsyncClient | None = None
+        meters: MeterProvider | None = None
         if checks is None:
+            # The process's one meter provider, or none with telemetry off (S2-13b).
+            meters = start_metrics(settings.telemetry, env=settings.env)
             resources = Resources.open(settings)
             app.state.checks = resources.checks()
             http = httpx2.AsyncClient()  # calls to Keycloak; each sets its own timeout
@@ -96,6 +100,8 @@ def create_app(
                 await resources.close()
             if owns_provider:
                 provider.shutdown()  # flushes the last batch of spans
+            if meters is not None:
+                meters.shutdown()  # sends the last counts
 
     app = FastAPI(
         title="RemitOps API",

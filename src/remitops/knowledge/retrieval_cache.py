@@ -41,6 +41,7 @@ from redis.exceptions import RedisError
 
 from remitops.core.db import Asker
 from remitops.core.settings import RetrievalSettings
+from remitops.knowledge.cache_metrics import Operation, count_unavailable
 
 FORMAT = 1  # the value's layout and the key's: raised when either changes
 RANKING_CODE = "1"  # raised whenever the search's SQL or fuse() ranks a question differently
@@ -223,8 +224,9 @@ class RetrievalCache:
             raise _unavailable("set", error) from error
 
 
-def _unavailable(operation: str, error: Exception) -> CacheUnavailable:
+def _unavailable(operation: Operation, error: Exception) -> CacheUnavailable:
     # The type only: the client's message may hold the address, never needed to act on it.
     found = type(error).__name__
     log.warning("retrieval cache unavailable", operation=operation, error=found)
+    count_unavailable("retrieval", operation)
     return CacheUnavailable(f"{operation}: {found}")
