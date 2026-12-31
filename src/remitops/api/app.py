@@ -106,6 +106,7 @@ def create_app(
     app.state.auth = auth
     app.state.audit = audit  # None until start-up opens the database, unless a test passes one
     app.state.searcher = searcher  # likewise
+    app.state.retrieval = settings.retrieval  # the evidence gate's thresholds (S2-9)
     app.state.policy = policy
     app.include_router(health_router)
     app.include_router(auth_router)

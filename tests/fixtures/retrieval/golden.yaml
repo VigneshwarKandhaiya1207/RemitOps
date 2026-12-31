@@ -4,6 +4,10 @@
 # chunks.json), and the rank it must reach at worst: 1 when the question can only mean that
 # chunk, 3 when a neighbouring chunk of the same runbook may fairly rank above it.
 #
+# Off-topic questions are ones no sample runbook answers: a few far from operations, most near
+# it (other systems the runbooks never mention). They calibrate the evidence gate (S2-9): its
+# default threshold for this model sits between their best similarity and the golden questions'.
+#
 # The questions are embedded once with the real model by record.py, next to this file, and the
 # vectors are committed in vectors.json, so the tests run offline. Changing a question, adding
 # one, or a chunker version that changes a chunk's text means recording again.
@@ -66,3 +70,13 @@ questions:
     file: large-manifest.md
     ordinal: 0
     within: 3
+
+off_topic:
+  - How long should I proof sourdough bread before baking it?
+  - What is a good plan for three days in Lisbon?
+  - How do I reduce Kafka consumer lag on a busy topic?
+  - Why is my Postgres replica falling further and further behind the primary?
+  - Our Redis cache evicts keys far too often. What should we change?
+  - How do I restore an S3 bucket that was deleted by mistake?
+  - How do I reset a user's password in Active Directory?
+  - The release pipeline fails while signing the build artifacts.

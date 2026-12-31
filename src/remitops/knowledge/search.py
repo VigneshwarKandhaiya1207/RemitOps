@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from remitops.core.db import Asker, as_user
 from remitops.core.db_errors import sqlstate, temporary
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
+from remitops.harness.guardrails import Evidence
 from remitops.harness.redaction import Redactor
 from remitops.knowledge.embed import RegisteredModel
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
@@ -76,6 +77,7 @@ class Hit:
     ordinal: int
     heading_path: tuple[str, ...]
     content: str
+    content_hash: str  # of the text embedded for the chunk, as ingestion stored it
     score: float  # the fused score
     vector_rank: int | None  # 1 is nearest; None: not among the vector candidates
     text_rank: int | None  # 1 is the best match; None: not among the text candidates
@@ -87,10 +89,15 @@ class SearchResult:
     hits: tuple[Hit, ...]
     model: str | None = None
     dimensions: int | None = None
-    # The nearest readable vector's similarity, fused or not: what the evidence gate reads (S2-9).
+    # The nearest readable vector's similarity, among the hits or not. The evidence gate weighs
+    # the hits' own (evidence()): they are what a model would be given.
     best_similarity: float | None = None
     vector_candidates: int = 0
     text_candidates: int = 0
+
+    def evidence(self) -> list[Evidence]:
+        """The hits as the evidence gate weighs them (harness/guardrails.py)."""
+        return [Evidence(hit.document_id, hit.content_hash, hit.similarity) for hit in self.hits]
 
 
 NOTHING = SearchResult(hits=())
@@ -187,7 +194,7 @@ WITH v AS (
     ) matched
 )
 SELECT c.id::text, c.document_id::text, d.path, d.title, c.ordinal, c.heading_path, c.content,
-       v.r, v.similarity, t.r
+       v.r, v.similarity, t.r, c.content_hash
 FROM v FULL JOIN t ON t.chunk_id = v.chunk_id
 JOIN remitops.chunks c ON c.id = COALESCE(v.chunk_id, t.chunk_id)
 JOIN remitops.documents d ON d.id = c.document_id
@@ -274,7 +281,7 @@ async def search(
         raise _database_error(error) from error
 
     by_id = {row[0]: row for row in rows}
-    # Columns: 7 is the vector rank, 8 the similarity, 9 the text rank.
+    # Columns: 7 is the vector rank, 8 the similarity, 9 the text rank, 10 the content hash.
     vector_ranked = [row[0] for row in sorted(rows, key=lambda row: row[7] or 0) if row[7]]
     text_ranked = [row[0] for row in sorted(rows, key=lambda row: row[9] or 0) if row[9]]
     fused = fuse(
@@ -309,7 +316,7 @@ async def search(
 
 def _hit(row: Any, score: float) -> Hit:
     chunk_id, document_id, path, title, ordinal, heading_path, content = row[:7]
-    vector_rank, similarity, text_rank = row[7:]
+    vector_rank, similarity, text_rank, content_hash = row[7:]
     return Hit(
         chunk_id=chunk_id,
         document_id=document_id,
@@ -318,6 +325,7 @@ def _hit(row: Any, score: float) -> Hit:
         ordinal=ordinal,
         heading_path=tuple(heading_path),
         content=content,
+        content_hash=content_hash,
         score=score,
         vector_rank=vector_rank,
         text_rank=text_rank,

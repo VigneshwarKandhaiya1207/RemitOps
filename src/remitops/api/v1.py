@@ -17,7 +17,9 @@ from remitops.api.permissions import any_signed_in_user, requires
 from remitops.api.session import SignedIn, csrf_token, signed_in
 from remitops.audit.log import AuditTrail, AuditUnavailableError
 from remitops.audit.verify import Verdict
+from remitops.core.settings import RetrievalSettings
 from remitops.harness.decisions import effective
+from remitops.harness.guardrails import evidence_gate
 from remitops.harness.policy import Capability
 from remitops.harness.policy_file import LoadedPolicy
 from remitops.identity.principal import Principal
@@ -124,11 +126,20 @@ class FoundChunk(BaseModel):
     similarity: float | None
 
 
+class EvidenceVerdict(BaseModel):
+    """The evidence gate's verdict on these hits: whether a model could be asked to answer."""
+
+    passed: bool
+    rule: str
+    reason: str  # numbers only, never a hit's text
+
+
 class SearchAnswer(BaseModel):
     model: str | None
     dimensions: int | None
     best_similarity: float | None
     hits: list[FoundChunk]
+    evidence: EvidenceVerdict
 
 
 @router.post("/runbooks/search", dependencies=[requires("runbook.read")])
@@ -157,6 +168,13 @@ async def search_runbooks(
         )
         retry = {"Retry-After": str(SEARCH_RETRY_AFTER_SECONDS)} if error.temporary else None
         raise HTTPException(503, "Search unavailable", headers=retry) from None
+    retrieval: RetrievalSettings = request.app.state.retrieval
+    verdict = evidence_gate(
+        result.evidence(),
+        model=result.model,
+        min_relevance=retrieval.min_relevance,
+        min_sources=retrieval.min_sources,
+    )
     return SearchAnswer(
         model=result.model,
         dimensions=result.dimensions,
@@ -175,4 +193,7 @@ async def search_runbooks(
             )
             for hit in result.hits
         ],
+        evidence=EvidenceVerdict(
+            passed=verdict.passed, rule=verdict.rule_id, reason=verdict.detail
+        ),
     )

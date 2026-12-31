@@ -6,11 +6,16 @@ Embeds, with the model golden.yaml names and REMITOPS_EMBEDDINGS__OPENAI_API_KEY
 
 - every chunk of the sample runbooks (tests/fixtures/runbooks), prepared exactly as ingestion
   prepares them (redacted, then chunked), as documents;
-- every golden question, redacted as search redacts it, as a query;
+- every golden and off-topic question, redacted as search redacts it, as a query;
 
 and writes vectors.json next to this file: each vector under the SHA-256 of the text it embeds,
 as little-endian float32 in base64 (Postgres stores vectors as float4, so nothing is lost). No
 text is stored, only hashes. Nothing here runs during the tests: they read vectors.json.
+
+Only texts without a recorded vector are sent; a recorded one is kept as it is, so recording a
+new question cannot move the ranks the golden tests pinned (the model's vectors can differ in
+their last digits from one call to the next). Vectors of texts no longer used are dropped. A
+recording of another model or chunker version is not reused: everything is embedded again.
 
 Run it again when a question changes or the chunker's version changes a chunk's text; the test
 tests/unit/knowledge/test_recorded_vectors.py fails until you do.
@@ -30,7 +35,7 @@ import yaml
 from remitops.core.settings import get_settings
 from remitops.harness.redaction import load_redactor
 from remitops.knowledge.chunking import CHUNKER_VERSION
-from remitops.knowledge.embeddings import Vector, open_provider
+from remitops.knowledge.embeddings import EmbeddingProvider, Purpose, Vector, open_provider
 from remitops.knowledge.github import FetchedFile
 from remitops.knowledge.preparation import Preparer
 
@@ -75,10 +80,44 @@ def chunk_texts() -> list[str]:
     return texts
 
 
+def golden_questions() -> list[str]:
+    return [entry["question"] for entry in golden()["questions"]]
+
+
+def off_topic_questions() -> list[str]:
+    questions: list[str] = golden()["off_topic"]
+    return questions
+
+
 def question_texts() -> list[str]:
-    """Each golden question, redacted as search redacts it."""
+    """Each golden and off-topic question, redacted as search redacts it."""
     redactor = load_redactor(DETECTORS)
-    return [redactor.redact(entry["question"]).text for entry in golden()["questions"]]
+    return [
+        redactor.redact(question).text for question in [*golden_questions(), *off_topic_questions()]
+    ]
+
+
+def recorded_before(model: str, dimensions: int) -> dict[str, dict[str, str]]:
+    """What vectors.json holds already, if it is of this model and chunker; else nothing."""
+    if not VECTORS.exists():
+        return {"documents": {}, "queries": {}}
+    before: dict[str, Any] = json.loads(VECTORS.read_text(encoding="utf-8"))
+    same = (before["model"], before["dimensions"], before["chunker"])
+    if same != (model, dimensions, CHUNKER_VERSION):
+        return {"documents": {}, "queries": {}}
+    return {"documents": before["documents"], "queries": before["queries"]}
+
+
+async def embed_missing(
+    texts: list[str], kept: dict[str, str], purpose: Purpose, provider: EmbeddingProvider
+) -> dict[str, str]:
+    """Each text's vector: the one recorded before if there is one, else a new one."""
+    missing = [text for text in texts if sha256(text) not in kept]
+    vectors = await provider.embed(missing, purpose) if missing else []
+    if any(vector is None for vector in vectors):
+        raise SystemExit("a text was refused as too long: nothing is written")
+    added = {sha256(t): encode(v) for t, v in zip(missing, vectors, strict=True) if v}
+    return {sha256(text): kept.get(sha256(text)) or added[sha256(text)] for text in texts}
 
 
 async def record() -> dict[str, Any]:
@@ -89,27 +128,22 @@ async def record() -> dict[str, Any]:
             f"the settings name {settings.model} at {settings.dimensions} dimensions;"
             f" golden.yaml records {wanted['model']} at {wanted['dimensions']}"
         )
-    documents, queries = chunk_texts(), question_texts()
+    kept = recorded_before(settings.model, settings.dimensions)
     async with httpx2.AsyncClient() as http:
         provider = await open_provider(settings, http)
-        document_vectors = await provider.embed(documents, "document")
-        query_vectors = await provider.embed(queries, "query")
-    texts, vectors = documents + queries, document_vectors + query_vectors
-    refused = [text for text, vector in zip(texts, vectors, strict=True) if vector is None]
-    if refused:
-        raise SystemExit(f"{len(refused)} texts were refused as too long: nothing is written")
+        documents = await embed_missing(chunk_texts(), kept["documents"], "document", provider)
+        queries = await embed_missing(question_texts(), kept["queries"], "query", provider)
     return {
         "model": provider.model,
         "dimensions": provider.dimensions,
         "chunker": CHUNKER_VERSION,
-        "documents": {
-            sha256(t): encode(v) for t, v in zip(documents, document_vectors, strict=True) if v
-        },
-        "queries": {sha256(t): encode(v) for t, v in zip(queries, query_vectors, strict=True) if v},
+        "documents": documents,
+        "queries": queries,
     }
 
 
 def main() -> None:
+    before = recorded_before(golden()["model"], golden()["dimensions"])
     recorded = asyncio.run(record())
     # LF on every system, as the repository keeps it.
     VECTORS.write_text(
@@ -123,6 +157,10 @@ def main() -> None:
                 "chunker": recorded["chunker"],
                 "documents": len(recorded["documents"]),
                 "queries": len(recorded["queries"]),
+                "sent": sum(
+                    len(set(recorded[kind]) - set(before[kind]))
+                    for kind in ("documents", "queries")
+                ),
             }
         )
     )

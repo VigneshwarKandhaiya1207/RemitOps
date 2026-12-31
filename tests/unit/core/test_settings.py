@@ -496,3 +496,50 @@ def test_retrieval_settings_that_cannot_rank_are_refused(
 
     with pytest.raises(ValidationError, match=problem):
         load()
+
+
+# --- The evidence gate (S2-9) ------------------------------------------------------------------
+
+
+def test_the_gate_is_calibrated_for_the_default_model_only(env: pytest.MonkeyPatch) -> None:
+    # Its value comes from the recorded golden and off-topic questions (design §7); any other
+    # model fails the gate until it is calibrated too.
+    retrieval = load().retrieval
+
+    assert set(retrieval.min_relevance) == {"text-embedding-3-small"}
+    assert 0 < retrieval.min_relevance["text-embedding-3-small"] < 1
+    assert retrieval.min_sources == 1
+
+
+def test_the_gate_s_thresholds_come_from_the_environment(env: pytest.MonkeyPatch) -> None:
+    env.setenv(
+        "REMITOPS_RETRIEVAL__MIN_RELEVANCE",
+        '{"text-embedding-3-small": 0.5, "text-embedding-3-large": 0.4}',
+    )
+    env.setenv("REMITOPS_RETRIEVAL__MIN_SOURCES", "2")
+
+    retrieval = load().retrieval
+
+    assert retrieval.min_relevance == {"text-embedding-3-small": 0.5, "text-embedding-3-large": 0.4}
+    assert retrieval.min_sources == 2
+
+
+@pytest.mark.parametrize(
+    ("variables", "problem"),
+    [
+        ({"MIN_RELEVANCE": '{"text-embedding-3-small": 1.01}'}, "min_relevance"),
+        ({"MIN_RELEVANCE": '{"text-embedding-3-small": 0}'}, "min_relevance"),
+        ({"MIN_RELEVANCE": '{"text-embedding-3-small": -0.2}'}, "min_relevance"),
+        ({"MIN_SOURCES": "0"}, "min_sources"),
+        ({"TOP_K": "3", "MIN_SOURCES": "4"}, "min_sources"),
+    ],
+    ids=["above-one", "zero", "negative", "no-source", "more-sources-than-hits"],
+)
+def test_a_gate_that_cannot_work_is_refused(
+    env: pytest.MonkeyPatch, variables: dict[str, str], problem: str
+) -> None:
+    for name, value in variables.items():
+        env.setenv(f"REMITOPS_RETRIEVAL__{name}", value)
+
+    with pytest.raises(ValidationError, match=problem):
+        load()

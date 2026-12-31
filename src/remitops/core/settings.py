@@ -5,7 +5,7 @@ import binascii
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -191,12 +191,25 @@ class RetrievalSettings(_Group):
     weight_text: float = Field(default=1.0, ge=0, le=10)
     statement_timeout_ms: int = Field(default=3000, ge=1, le=60_000)
 
+    # The evidence gate (S2-9, GRD-3, harness/guardrails.py). The best hit's cosine similarity must
+    # reach the active model's threshold: similarity scales differ between models, so each model
+    # has its own, and a model with none fails the gate. text-embedding-3-small's sits midway
+    # between the highest off-topic best similarity, 0.4739 on the real corpus, and the lowest
+    # answered one, 0.5298 over the sample runbooks (design §7). A refusal is the safe error.
+    min_relevance: dict[str, Annotated[float, Field(gt=0, le=1)]] = Field(
+        default_factory=lambda: {"text-embedding-3-small": 0.50}
+    )
+    # Distinct documents among the hits that reach the threshold, identical text counted once.
+    min_sources: int = Field(default=1, ge=1)
+
     @model_validator(mode="after")
     def _can_rank(self) -> Self:
         if self.weight_vector == 0 and self.weight_text == 0:
             raise ValueError("retrieval.weight_vector and weight_text cannot both be 0")
         if self.k_candidates < self.top_k:
             raise ValueError("retrieval.k_candidates must be at least retrieval.top_k")
+        if self.min_sources > self.top_k:
+            raise ValueError("retrieval.min_sources cannot exceed retrieval.top_k")
         return self
 
 

@@ -6,6 +6,7 @@ Who may call it: test_route_declarations.py.
 """
 
 from collections.abc import Set as AbstractSet
+from dataclasses import replace
 from typing import Any
 
 import httpx2
@@ -14,13 +15,15 @@ from structlog.testing import capture_logs
 
 from remitops.api.app import create_app
 from remitops.api.session import signed_in
-from remitops.core.settings import Settings
+from remitops.core.settings import RetrievalSettings, Settings
 from remitops.identity.principal import Principal
 from remitops.knowledge.search import Hit, SearchError, SearchResult
 from tests.unit.audit.recorder import Recorder
 from tests.unit.harness.test_decisions import CAPABILITIES
 
 PATH = "/api/v1/runbooks/search"
+# The gate's threshold here, whatever the default calibration says.
+GATE = RetrievalSettings(min_relevance={"text-embedding-3-small": 0.5})
 QUESTION = "Prometheus says a scrape target is down and its metrics are missing"
 HIT = Hit(
     chunk_id="c-1",
@@ -30,6 +33,7 @@ HIT = Hit(
     ordinal=0,
     heading_path=("Target Down", "Meaning"),
     content="One or more scrape targets are down.",
+    content_hash="1f" * 32,
     score=0.0325,
     vector_rank=1,
     text_rank=2,
@@ -64,7 +68,8 @@ class Searcher:
 class Site:
     def __init__(self, settings: Settings, searcher: Searcher | None) -> None:
         self.audit = Recorder()
-        self.app = create_app(settings, checks={}, audit=self.audit, searcher=searcher)
+        gated = settings.model_copy(update={"retrieval": GATE})
+        self.app = create_app(gated, checks={}, audit=self.audit, searcher=searcher)
         self.sign_in("responder")
 
     def sign_in(self, *roles: str) -> Principal:
@@ -112,6 +117,14 @@ async def test_the_hits_come_back_best_first_with_how_each_ranked(site: Site) ->
                 "similarity": 0.61,
             }
         ],
+        "evidence": {
+            "passed": True,
+            "rule": "EV-GATE",
+            "reason": (
+                "best similarity 0.6100 meets 0.5000 for text-embedding-3-small;"
+                " 1 supporting document, 1 needed"
+            ),
+        },
     }
     assert response.headers["cache-control"] == "no-store"  # runbook text stays out of caches
 
@@ -141,6 +154,28 @@ async def test_nothing_found_is_an_empty_list(settings: Settings) -> None:
         "dimensions": None,
         "best_similarity": None,
         "hits": [],
+        "evidence": {"passed": False, "rule": "EV-GATE", "reason": "no evidence"},
+    }
+
+
+async def test_weak_evidence_is_returned_with_the_gate_s_refusal(settings: Settings) -> None:
+    # Search still shows what it found; the verdict is what decides whether a model may answer.
+    weak = SearchResult(
+        hits=(replace(HIT, similarity=0.3),),
+        model="text-embedding-3-small",
+        dimensions=1536,
+        best_similarity=0.3,
+    )
+    site = Site(settings, Searcher(weak))
+
+    response = await site.ask({"question": QUESTION})
+
+    assert response.status_code == 200
+    assert len(response.json()["hits"]) == 1
+    assert response.json()["evidence"] == {
+        "passed": False,
+        "rule": "EV-GATE",
+        "reason": "best similarity 0.3000 is below 0.5000 for text-embedding-3-small",
     }
 
 
