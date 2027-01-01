@@ -119,6 +119,6 @@ name = "only the composition roots import api and workers"
 type = "forbidden"
 source_modules = [
   "remitops.core", "remitops.identity", "remitops.harness", "remitops.knowledge",
-  "remitops.agents", "remitops.actions", "remitops.audit",
+  "remitops.agents", "remitops.actions", "remitops.audit", "remitops.evaluation",
 ]
 forbidden_modules = ["remitops.api", "remitops.workers"]

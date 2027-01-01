@@ -1,0 +1,67 @@
+# The golden questions (golden.yaml) as an evaluation set (S2-14a): each names its document by
+# source and path and quotes the sentence that answers it, instead of a chunk's ordinal. The
+# questions are the recorded ones, so the runner is tested offline with the real model's vectors.
+# The styles are as a person would ask: by a tool's or an alert's name, or by what they see.
+
+description: The golden questions over the sample runbooks, anchored on the chunks they name.
+
+questions:
+  - question: A node stopped reporting its status and is marked unreachable. What does that mean?
+    source: storefront-runbooks
+    path: runbooks/alert-runbook.md
+    anchors: ["A node has not reported its status to the control plane for more than five minutes."]
+    style: symptom
+
+  - question: How do I read the kubelet logs of a node?
+    source: storefront-runbooks
+    path: runbooks/alert-runbook.md
+    anchors: ['oc adm node-logs "$NODE" -u kubelet --tail=200']
+    style: name
+
+  - question: How do I approve a pending kubelet certificate?
+    source: storefront-runbooks
+    path: runbooks/alert-runbook.md
+    anchors: ["Approve it with `oc adm certificate approve`"]
+    style: name
+
+  - question: Why is my pod stuck in Pending and never scheduled?
+    source: storefront-runbooks
+    path: runbooks/hugo-page.md
+    anchors: ["A Pod stays `Pending` when the scheduler cannot place it on a node."]
+    style: symptom
+
+  - question: Prometheus says a scrape target is down and its metrics are missing
+    source: storefront-runbooks
+    path: runbooks/operator-runbook.md
+    anchors: ["One or more scrape targets have been unreachable for longer than the alert's `for` duration."]
+    style: symptom
+
+  - question: Who do I page if the owning team does not acknowledge?
+    source: payments-runbooks
+    path: runbooks/no-headings.md
+    anchors: ["If they do not acknowledge within fifteen minutes, page their manager."]
+    style: symptom
+
+  - question: How do I debug a pod with an ephemeral container?
+    source: storefront-runbooks
+    path: runbooks/task-page.md
+    anchors: ["kubectl debug -it ephemeral-demo --image=busybox:1.28 --target=ephemeral-demo"]
+    style: name
+
+  - question: Where do I find the logs of a crashing container?
+    source: storefront-runbooks
+    path: runbooks/task-page.md
+    anchors: ["kubectl logs --previous ${POD_NAME} ${CONTAINER_NAME}"]
+    style: symptom
+
+  - question: How do I move the operator's pods onto the infrastructure nodes?
+    source: payments-runbooks
+    path: runbooks/long-procedure.md
+    anchors: ["Set the node placement on the operator's resource"]
+    style: name
+
+  - question: The new version of the web application never became available after the rollout
+    source: payments-runbooks
+    path: runbooks/large-manifest.md
+    anchors: ["has not become available within the expected time after a rollout started."]
+    style: symptom

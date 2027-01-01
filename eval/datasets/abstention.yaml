@@ -1,0 +1,35 @@
+# The abstention evaluation set (S2-14a). Read by remitops.evaluation.datasets.
+#
+# no_source: operations questions close to the corpus's domain that none of its documents answer.
+# The evidence gate should refuse each. The retrieval set's questions are the answerable half, and
+# the gate should let each through. Questions a reader may not see are tested on the fixture corpus
+# only: every real source is readable by every reading role.
+description: >-
+  24 operations questions on tools and services outside the corpus (message brokers, databases,
+  cloud services, CI, service meshes), none answered by its documents. Written by a model,
+  reviewed by a person.
+no_source:
+  - "How do I rotate the TLS certificates of the Kafka brokers?"
+  - "Why does Redis Sentinel not promote a replica during failover?"
+  - "How do I tune PostgreSQL autovacuum for a very large table?"
+  - "How do I release a stuck Terraform state lock in S3?"
+  - "How do I raise the maximum connections on an AWS RDS MySQL instance?"
+  - "Why is my Istio sidecar returning 503 errors with the UC flag?"
+  - "How do I make Argo CD sync a Helm chart from a private repository?"
+  - "Why is Vault sealed again after a restart?"
+  - "Why is my Jenkins pipeline agent so slow to start builds?"
+  - "How do I restore a MongoDB replica set member from a snapshot?"
+  - "Why does Cassandra warn about too many tombstones?"
+  - "How do I renew the registration token of a GitHub Actions runner?"
+  - "What is the RabbitMQ memory high watermark alarm?"
+  - "How do I change the VM size of an AKS node pool?"
+  - "Why does my Lambda function time out connecting to a resource in the VPC?"
+  - "Why does a Consul agent fail gossip with the other members?"
+  - "How do I roll back a failed Flyway database migration?"
+  - "Why is CloudFront serving stale content after a deploy?"
+  - "How do I recover an Active Directory domain controller from a USN rollback?"
+  - "How do I tune JVM garbage collection for a Kafka Connect worker?"
+  - "How do I set up Datadog APM tracing for a Django app?"
+  - "Why is my ZooKeeper ensemble losing quorum?"
+  - "How do I find and delete unattached EBS volumes?"
+  - "How do I increase the upload size limit of the NGINX Ingress Controller?"
