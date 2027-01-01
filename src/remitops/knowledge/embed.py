@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from remitops.audit.log import append
 from remitops.core.db_errors import sqlstate, temporary
+from remitops.knowledge.chunking import NO_PREFIX
 from remitops.knowledge.embeddings import EmbeddingProvider, Vector
 from remitops.knowledge.vector_tables import checked
 
@@ -82,9 +83,16 @@ class _Described(Protocol):
     dimensions: int
 
 
-def text_to_embed(heading_text: str, content: str, content_hash: str) -> str:
+def prefixed(chunking: str) -> bool:
+    """Whether a document's chunks were hashed with their heading path: its key says if not."""
+    return NO_PREFIX not in chunking.split(";")
+
+
+def text_to_embed(
+    heading_text: str, content: str, content_hash: str, *, prefixed: bool = True
+) -> str:
     """The chunk's text as ingestion hashed it, or EmbedError if it does not match the hash."""
-    embedded = f"{heading_text}\n\n{content}"
+    embedded = f"{heading_text}\n\n{content}" if prefixed else content
     if hashlib.sha256(embedded.encode()).hexdigest() != content_hash:
         raise EmbedError("a chunk's text does not match its hash: nothing is embedded")
     return embedded
@@ -124,7 +132,8 @@ _REGISTERED = text(
 )
 # The table name is checked by pick_model before either is formatted.
 _PENDING = (
-    "SELECT c.id::text, c.heading_text, c.content, c.content_hash FROM remitops.chunks c"
+    "SELECT c.id::text, c.heading_text, c.content, c.content_hash, d.chunking"
+    " FROM remitops.chunks c"
     " JOIN remitops.documents d ON d.id = c.document_id"
     " JOIN remitops.sources s ON s.id = d.source_id"
     " WHERE s.name = :name AND NOT EXISTS"
@@ -172,7 +181,10 @@ async def embed_source(
         raise _database_error(source_name, error) from error
 
     check_budget(len(pending), max_texts)
-    texts = [(chunk_id, text_to_embed(*rest)) for chunk_id, *rest in pending]
+    texts = [
+        (chunk_id, text_to_embed(heading, content, digest, prefixed=prefixed(chunking)))
+        for chunk_id, heading, content, digest, chunking in pending
+    ]
     insert = text(_INSERT.format(table=model.table))
     embedded = too_long = 0
     for start in range(0, len(texts), batch_size):

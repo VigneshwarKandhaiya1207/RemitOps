@@ -143,6 +143,9 @@ DIRECT = {
     # without a vector (read only), each batch's vectors, and the run's audit entry. No model
     # call is made inside any of them.
     "knowledge/embed.py": 3,
+    # The chunking sweep (S2-14b), as remitops_ingest in the isolated remitops_eval database
+    # only: ingestion's own write of a source downloaded once, the same transaction ingest opens.
+    "evaluation/sweep.py": 1,
     # Switching the active embedding model (S2-7c): the migrator's transaction locks chunks and
     # the new table against writes, moves the flag and audits it; inside it, a read-only
     # transaction as remitops_ingest counts the chunks without a vector, which the migrator

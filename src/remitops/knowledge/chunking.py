@@ -54,6 +54,8 @@ from remitops.knowledge.github import body_of, title_of
 from remitops.knowledge.hugo import render
 
 CHUNKER_VERSION = "5"
+# The chunking key's part for chunks embedded and hashed without their heading path (S2-14b).
+NO_PREFIX = "prefix=off"
 SEPARATOR = " \u203a "  # a single right-pointing angle quotation mark
 
 TokenCounter = Callable[[str], int]

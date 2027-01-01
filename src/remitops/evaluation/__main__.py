@@ -23,33 +23,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx2
-from sqlalchemy import text
 
-from remitops.core.db import as_user, create_engine
+from remitops.core.db import create_engine
 from remitops.core.settings import Settings, get_settings
+from remitops.evaluation.context import read_corpus, reader_for
 from remitops.evaluation.datasets import load_abstention_set, load_retrieval_set
 from remitops.evaluation.report import RunInfo, render
-from remitops.evaluation.runner import Mode, run_abstention, run_retrieval
-from remitops.harness.decisions import effective
-from remitops.harness.policy_file import load_policy
+from remitops.evaluation.runner import run_sets
 from remitops.harness.redaction import load_redactor
-from remitops.identity.principal import Principal
 from remitops.knowledge.chunking import CHUNKER_VERSION
 from remitops.knowledge.searcher import QueryProviders
 from remitops.knowledge.sources import load_sources
 
 DATASETS = Path("eval/datasets")
-MODES: tuple[Mode, ...] = ("hybrid", "vector", "text")
-
-_CORPUS = text(
-    """
-    SELECT (SELECT generation FROM remitops.corpus_state),
-           m.model, m.dimensions
-    FROM remitops.embedding_models m
-    WHERE m.is_active
-    """
-)
-_CHUNKING = text("SELECT DISTINCT chunking FROM remitops.documents ORDER BY chunking")
 
 
 def arguments(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -66,66 +52,39 @@ def arguments(argv: Sequence[str] | None) -> argparse.Namespace:
 async def evaluate(args: argparse.Namespace, settings: Settings) -> str:
     retrieval_set = load_retrieval_set(args.retrieval)
     abstention_set = load_abstention_set(args.abstention)
-    policy = load_policy(settings.policy_path)
-    if args.role not in policy.policy.roles:
-        raise SystemExit(f"unknown role: {args.role}")
-    reader = Principal(
-        subject=f"evaluation-{args.role}",
-        roles=frozenset({args.role}),
-        teams=frozenset(),
-        session_id="none",  # no session: nothing here is signed in
-    )
-    capabilities = effective(reader, None, policy.policy).capabilities
+    reader, capabilities = reader_for(args.role, settings.policy_path)
     engine = create_engine(settings.db)
     try:
         async with httpx2.AsyncClient() as http:
-            provider_for = QueryProviders(settings.embeddings, http)
-            redactor = load_redactor(settings.redaction_path)
-            async with as_user(
+            corpus = await read_corpus(
                 engine,
                 reader,
                 capabilities=capabilities,
                 statement_timeout_ms=settings.retrieval.statement_timeout_ms,
-            ) as connection:
-                corpus = (await connection.execute(_CORPUS)).one()
-                chunking = tuple(row[0] for row in await connection.execute(_CHUNKING))
-            modes = [
-                await run_retrieval(
-                    engine,
-                    reader,
-                    retrieval_set,
-                    capabilities=capabilities,
-                    provider_for=provider_for,
-                    provider_kind=settings.embeddings.provider,
-                    redactor=redactor,
-                    settings=settings.retrieval,
-                    mode=mode,
-                )
-                for mode in MODES
-            ]
-            abstention = await run_abstention(
+            )
+            modes, abstention = await run_sets(
                 engine,
                 reader,
-                answerable=[question.question for question in retrieval_set.questions],
-                no_source=list(abstention_set.no_source),
+                retrieval_set,
+                abstention_set.no_source,
                 capabilities=capabilities,
-                provider_for=provider_for,
+                provider_for=QueryProviders(settings.embeddings, http),
                 provider_kind=settings.embeddings.provider,
-                redactor=redactor,
+                redactor=load_redactor(settings.redaction_path),
                 settings=settings.retrieval,
             )
     finally:
         await engine.dispose()
     info = RunInfo(
         date=datetime.now(UTC),
-        model=corpus[1],
-        dimensions=corpus[2],
+        model=corpus.model,
+        dimensions=corpus.dimensions,
         chunker_version=CHUNKER_VERSION,
-        generation=corpus[0],
+        generation=corpus.generation,
         commits={source.name: source.commit for source in load_sources(settings.sources_path)},
         settings=settings.retrieval,
         reader=args.role,
-        chunking=chunking,
+        chunking=corpus.chunking,
     )
     return render(
         info,
@@ -140,9 +99,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = arguments(argv)
     if args.output.exists():
         raise SystemExit(f"{args.output} exists: a committed report is never replaced")
-    report = asyncio.run(evaluate(args, get_settings()))
+    # Async psycopg cannot use Windows' default Proactor loop (as in audit/verify.py).
+    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    report = asyncio.run(evaluate(args, get_settings()), loop_factory=loop_factory)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(report, encoding="utf-8")
+    args.output.write_text(report, encoding="utf-8", newline="\n")  # the same bytes on Windows
     sys.stdout.write(f"wrote {args.output}\n")
 
 
