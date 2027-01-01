@@ -1,0 +1,379 @@
+# The retrieval evaluation set (S2-14a): questions over the real corpus, each naming the document
+# that answers it and quoting the sentences that answer it. Read by remitops.evaluation.datasets.
+#
+# - path: the document's path in its source, as stored.
+# - anchors: exact sentences from the answering passage. Whitespace is compared collapsed; case must
+#   match. The chunks holding an anchor are the relevant ones, found afresh on every run, so the set
+#   stays valid when the chunker's limits change. An anchor found in no chunk stops the run.
+# - style: name (asked by the alert's or the tool's name) or symptom (asked by what is seen).
+description: >-
+  60 questions over the three real sources, 20 each (10 asked by name, 10 by symptom). Each names
+  the document that answers it and quotes the answering sentences. Written by a model, reviewed by
+  a person.
+questions:
+  # prometheus-operator-runbooks: by name
+  - question: "What does the KubePodCrashLooping alert mean?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubePodCrashLooping.md
+    anchors:
+      - "Pod is in CrashLoop which means the app dies or is unresponsive and kubernetes tries to restart it automatically."
+    style: name
+  - question: "What is the Watchdog alert for?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/general/Watchdog.md
+    anchors:
+      - "This is an alert meant to ensure that the entire alerting pipeline is functional."
+    style: name
+  - question: "What is the InfoInhibitor alert used for?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/general/InfoInhibitor.md
+    anchors:
+      - "This is an alert that is used to inhibit info alerts."
+    style: name
+  - question: "Should I raise CPU limits when CPUThrottlingHigh fires?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/CPUThrottlingHigh.md
+    anchors:
+      - "User shouldn't increase CPU limits unless the application is behaving erratically (another alert firing)."
+    style: name
+  - question: "What triggers KubeHpaMaxedOut?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeHpaMaxedOut.md
+    anchors:
+      - "Horizontal Pod Autoscaler has been running at max replicas for longer than 15 minutes."
+    style: name
+  - question: "When does KubeletTooManyPods fire?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeletTooManyPods.md
+    anchors:
+      - "The alert fires when a specific node is running >95% of its capacity of pods (110 by default)."
+    style: name
+  - question: "How do I mitigate KubeQuotaExceeded?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeQuotaExceeded.md
+    anchors:
+      - "Review existing quota for given namespace and adjust it accordingly."
+    style: name
+  - question: "What is the impact of KubeClientCertificateExpiration?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeClientCertificateExpiration.md
+    anchors:
+      - "Client will not be able to interact with the cluster."
+    style: name
+  - question: "What usually causes ConfigReloaderSidecarErrors?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus-operator/ConfigReloaderSidecarErrors.md
+    anchors:
+      - "Usually means new config was rejected by the controlled app because it contains errors such as unknown configuration sections or bad resource definitions."
+    style: name
+  - question: "What does KubeDaemonSetRolloutStuck mean?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeDaemonSetRolloutStuck.md
+    anchors:
+      - "DaemonSet update is stuck waiting for replaced pod."
+    style: name
+  # prometheus-operator-runbooks: by symptom
+  - question: "Connections on one node are being dropped and its connection tracking table is nearly full"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/node/NodeHighNumberConntrackEntriesUsed.md
+    anchors:
+      - "When reached the limit then some connections will be dropped, degrading service quality."
+    style: symptom
+  - question: "TLS handshakes fail on one node because its time is wrong"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/node/NodeClockSkewDetected.md
+    anchors:
+      - "This can cause issues with handling TLS as well as problems with other time-sensitive applications."
+    style: symptom
+  - question: "Applications on one node cannot reach other services and its network card reports errors on incoming traffic"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/node/NodeNetworkReceiveErrs.md
+    anchors:
+      - "Investigate networking issues on the node and to connected hardware."
+    style: symptom
+  - question: "Metrics in our remote storage lag far behind what the local Prometheus has"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus/PrometheusRemoteWriteBehind.md
+    anchors:
+      - "Increased data lag between locations."
+    style: symptom
+  - question: "Prometheus cannot compact its data blocks"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus/PrometheusTSDBCompactionsFailing.md
+    anchors:
+      - "Increase Prometheus pod memory so that it caches more from disk."
+    style: symptom
+  - question: "A container sits in the Waiting state for a long time and never starts"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeContainerWaiting.md
+    anchors:
+      - "Container in pod is in Waiting state for too long."
+    style: symptom
+  - question: "We changed our StatefulSet but its pods still run the old version"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeStatefulSetUpdateNotRolledOut.md
+    anchors:
+      - "StatefulSet update has not been rolled out."
+    style: symptom
+  - question: "Metrics for some Kubernetes objects are missing from kube-state-metrics"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kube-state-metrics/KubeStateMetricsShardingMismatch.md
+    anchors:
+      - "Unable to get metrics for certain resources."
+    style: symptom
+  - question: "A node runs so many pods that it is getting slow"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeletTooManyPods.md
+    anchors:
+      - "Approaching that limit may affect performance and availability of that node."
+    style: symptom
+  - question: "Our app stopped scaling out even though the load keeps rising"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeHpaMaxedOut.md
+    anchors:
+      - "Horizontal Pod Autoscaler won't be able to add new pods and thus scale application."
+    style: symptom
+  # kubernetes-debugging: by name
+  - question: "What does an Init:N/M pod status mean?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-init-containers.md
+    anchors:
+      - "A Pod status beginning with `Init:` summarizes the status of Init Container execution."
+    style: name
+  - question: "How do I see the logs of an init container?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-init-containers.md
+    anchors:
+      - "Pass the Init Container name along with the Pod name to access its logs."
+    style: name
+  - question: "Where does Kubernetes read a container's termination message from?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/determine-reason-pod-failure.md
+    anchors:
+      - "Kubernetes retrieves termination messages from the termination message file specified in the `terminationMessagePath` field of a Container, which has a default value of `/dev/termination-log`."
+    style: name
+  - question: "How do I pick a container with kubectl exec when the pod has several?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/get-shell-running-container.md
+    anchors:
+      - "If a Pod has more than one container, use `--container` or `-c` to specify a container in the `kubectl exec` command."
+    style: name
+  - question: "What is crictl?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/crictl.md
+    anchors:
+      - "`crictl` is a command-line interface for CRI-compatible container runtimes."
+    style: name
+  - question: "When should I use kubectl debug node?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/kubectl-node-debug.md
+    anchors:
+      - "This command is helpful in scenarios where you can't access your Node by using an SSH connection."
+    style: name
+  - question: "What is Node Problem Detector?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/monitor-node-health.md
+    anchors:
+      - "is a daemon for monitoring and reporting about a node's health."
+    style: name
+  - question: "How do I configure the audit log backend of kube-apiserver?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/audit.md
+    anchors:
+      - "You can configure the log audit backend using the following `kube-apiserver` flags:"
+    style: name
+  - question: "What are ephemeral containers useful for?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-running-pod.md
+    anchors:
+      - "Ephemeral containers are useful for interactive troubleshooting when `kubectl exec` is insufficient because a container has crashed or a container image doesn't include debugging utilities"
+    style: name
+  - question: "Where does metrics-server get the numbers that kubectl top shows?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/resource-metrics-pipeline.md
+    anchors:
+      - "The metrics-server fetches resource metrics from the kubelets and exposes them in the Kubernetes API server through the Metrics API for use by the HPA and VPA."
+    style: name
+  # kubernetes-debugging: by symptom
+  - question: "I created a Service for my running pods but requests to it get no response"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "An issue that comes up rather frequently for new installations of Kubernetes is that a Service is not working properly."
+    style: symptom
+  - question: "The Service name does not resolve from inside a pod"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "If the above still fails, DNS lookups are not working for your Service."
+    style: symptom
+  - question: "My Service exists but has no pods behind it"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "If the `ENDPOINTS` column is `<none>`, you should check that the `spec.selector` field of your Service actually selects for `metadata.labels` values on your Pods."
+    style: symptom
+  - question: "A pod cannot reach itself through its own Service IP"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "usually when `kube-proxy` is running in `iptables` mode and Pods are connected with bridge network."
+    style: symptom
+  - question: "My pod stays Pending because no node has room for it"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-running-pod.md
+    anchors:
+      - "The message tells us that there were not enough resources for the Pod on any of the nodes."
+    style: symptom
+  - question: "My container crashed and restarted, and I need the logs from before the restart"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-running-pod.md
+    anchors:
+      - "If your container has previously crashed, you can access the previous container's crash log with:"
+    style: symptom
+  - question: "kubectl keeps losing its connection to the cluster while I am on the VPN"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/troubleshoot-kubectl.md
+    anchors:
+      - "Sometimes, VPN disconnections can lead to connection issues with the cluster."
+    style: symptom
+  - question: "A pod was scheduled to a worker but never starts running there"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-pods.md
+    anchors:
+      - "If a Pod is stuck in the `Waiting` state, then it has been scheduled to a worker node, but it can't run on that machine."
+    style: symptom
+  - question: "A pod that asks for dedicated CPUs and memory is rejected by the node it was placed on"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/topology.md
+    anchors:
+      - "the pod's request is rejected due to particular Topology Manager policy constraints"
+    style: symptom
+  - question: "I want to run one service on my laptop while it talks to the rest of the remote cluster"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/local-debugging.md
+    anchors:
+      - "Telepresence installs a traffic-agent sidecar next to your existing application's container running in the remote cluster."
+    style: symptom
+  # openshift-runbooks: by name
+  - question: "What does CoreDNSErrorsHigh mean?"
+    source: openshift-runbooks
+    path: alerts/cluster-dns-operator/CoreDNSErrorsHigh.md
+    anchors:
+      - "CoreDNS is returning SERVFAIL more than 1% of total requests."
+    style: name
+  - question: "When does etcdDatabaseQuotaLowSpace fire?"
+    source: openshift-runbooks
+    path: alerts/cluster-etcd-operator/etcdDatabaseQuotaLowSpace.md
+    anchors:
+      - "This alert fires at critical severity when the total existing DB size exceeds 85% of the maximum DB quota."
+    style: name
+  - question: "What is the impact of ImageRegistryStorageFull?"
+    source: openshift-runbooks
+    path: alerts/cluster-image-registry-operator/ImageRegistryStorageFull.md
+    anchors:
+      - "Builds and direct pushes to the image registry will fail."
+    style: name
+  - question: "When is AuditLogError triggered?"
+    source: openshift-runbooks
+    path: alerts/cluster-kube-apiserver-operator/AuditLogError.md
+    anchors:
+      - "This alert is triggered when an API Server instance in the cluster is unable to write audit logs."
+    style: name
+  - question: "What does PodDisruptionBudgetAtLimit mean?"
+    source: openshift-runbooks
+    path: alerts/cluster-kube-controller-manager-operator/PodDisruptionBudgetAtLimit.md
+    anchors:
+      - "is fired when the pod disruption budget is at the minimum disruptions allowed level."
+    style: name
+  - question: "How do I find which Operator ClusterOperatorDegraded is about?"
+    source: openshift-runbooks
+    path: alerts/cluster-monitoring-operator/ClusterOperatorDegraded.md
+    anchors:
+      - "The alert message indicates the Operator for which the alert triggered."
+    style: name
+  - question: "What is the NodeWithoutOVNKubeNodePodRunning alert?"
+    source: openshift-runbooks
+    path: alerts/cluster-network-operator/NodeWithoutOVNKubeNodePodRunning.md
+    anchors:
+      - "alert is triggered when one or more Linux nodes do not have a running OVNkube-node pod for a period of time."
+    style: name
+  - question: "What happens when CephClusterNearFull fires?"
+    source: openshift-runbooks
+    path: alerts/openshift-container-storage-operator/CephClusterNearFull.md
+    anchors:
+      - "Storage cluster utilization has crossed 75% and will become read-only at 85%."
+    style: name
+  - question: "What does ThanosRuleQueueIsDroppingAlerts indicate?"
+    source: openshift-runbooks
+    path: alerts/cluster-monitoring-operator/ThanosRuleQueueIsDroppingAlerts.md
+    anchors:
+      - "alert triggers when the Thanos Ruler queue is found to be dropping alerting events."
+    style: name
+  - question: "What is V4SubnetAllocationThresholdExceeded?"
+    source: openshift-runbooks
+    path: alerts/cluster-network-operator/V4SubnetAllocationThresholdExceeded.md
+    anchors:
+      - "alert is triggered when more than 80% of subnets for nodes are allocated."
+    style: name
+  # openshift-runbooks: by symptom
+  - question: "Monitoring has not been able to scrape any kubelet for more than 15 minutes"
+    source: openshift-runbooks
+    path: alerts/cluster-monitoring-operator/KubeletDown.md
+    anchors:
+      - "either because the monitoring system can't connect to the Kubelets or because the Kubelets fail to respond in time."
+    style: symptom
+  - question: "A node does not finish rebooting after a machine configuration change"
+    source: openshift-runbooks
+    path: alerts/machine-config-operator/MachineConfigDaemonRebootError.md
+    anchors:
+      - "If the MCD is unable to complete the reboot within 5 minutes, the alert will fire."
+    style: symptom
+  - question: "The cluster upgrade is stuck because a node cannot be drained"
+    source: openshift-runbooks
+    path: alerts/machine-config-operator/MachineConfigControllerDrainError.md
+    anchors:
+      - "If the MCO fails to drain a node during an upgrade, the upgrade will not be able to progress/complete."
+    style: symptom
+  - question: "One storage disk on a host has stopped responding"
+    source: openshift-runbooks
+    path: alerts/openshift-container-storage-operator/CephOSDDiskNotResponding.md
+    anchors:
+      - "A disk device on one of the hosts is not responding, potentially impacting the performance and availability of the OSD."
+    style: symptom
+  - question: "Only one storage monitor pod is still running"
+    source: openshift-runbooks
+    path: alerts/openshift-container-storage-operator/CephMonQuorumLost.md
+    anchors:
+      - "This alert indicates that there is only 1 monitor pod running or even none."
+    style: symptom
+  - question: "Red Hat support can no longer see our cluster's health data"
+    source: openshift-runbooks
+    path: alerts/cluster-monitoring-operator/TelemeterClientFailures.md
+    anchors:
+      - "When the alert fires, Red Hat support and engineering teams don't have a complete view of the cluster anymore."
+    style: symptom
+  - question: "System services on a node use more memory than the kubelet set aside for them"
+    source: openshift-runbooks
+    path: alerts/machine-config-operator/SystemMemoryExceedsReservation.md
+    anchors:
+      - "This alert is triggered when system daemons are detected to be using more memory than is reserved by the kubelet."
+    style: symptom
+  - question: "The component that orchestrates cluster updates has stopped reporting metrics"
+    source: openshift-runbooks
+    path: alerts/cluster-version-operator/ClusterVersionOperatorDown.md
+    anchors:
+      - "when the Cluster Version Operator is not providing any metrics to Prometheus for more than 10 minutes."
+    style: symptom
+  - question: "A persistent volume in a system namespace is running out of inodes"
+    source: openshift-runbooks
+    path: alerts/cluster-monitoring-operator/KubePersistentVolumeInodesFillingUp.md
+    anchors:
+      - "alert triggers when a persistent volume in one of the system namespaces has less than 3% of its allocated inodes left."
+    style: symptom
+  - question: "What happens if the certificate that signs etcd's server certificates expires?"
+    source: openshift-runbooks
+    path: alerts/cluster-etcd-operator/etcdSignerCAExpirationCritical.md
+    anchors:
+      - "When the etcd server signer certificate expires, your cluster will become unavailable and very hard to recover."
+    style: symptom

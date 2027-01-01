@@ -34,6 +34,7 @@ remitops/
 │   ├── agents/        LangGraph workflow, chat agent, tools, prompts, model gateway
 │   ├── actions/       action policy glue, executor, simulator client
 │   ├── audit/         hash-chained audit writer and verifier
+│   ├── evaluation/    question sets, anchors, metrics, runner, report
 │   ├── api/           FastAPI app: routers, dependencies, SSE
 │   └── workers/       Celery app, task definitions, beat schedule
 ├── simulator/         separate package and service: CMDB, telemetry, actions, scenarios
@@ -43,7 +44,7 @@ remitops/
 ├── ontology/ontology.yaml
 ├── migrations/        Alembic
 ├── infra/             compose files, keycloak realm, traefik, otel collector, grafana provisioning
-├── eval/              datasets, suites, runner, committed reports
+├── eval/              datasets and committed reports
 ├── tests/             unit, integration, e2e (Playwright)
 └── docs/              PRD, ADRs, architecture, specs, plans
 ```
@@ -434,6 +435,18 @@ An extracted entity's name is shown to the model only if at least one of its `so
 
 **Why no community summaries.** Model-written summaries of graph clusters combine text from documents with different access lists, so no single access list is correct for the summary. They are left out (ADR-0002).
 
+### 7.3 Retrieval evaluation
+
+`src/remitops/evaluation/` measures retrieval and abstention on the real corpus (PRD §8.1). The question sets and the reports live in `eval/`: the sets are data for review, and a report is committed evidence that is never replaced.
+
+**Labels that survive re-chunking.** A retrieval question names the document that answers it, by source and path, and quotes one or more exact sentences from the answer (its anchors). Each run reads the document's chunks and finds the relevant ones again: those holding an anchor, with whitespace compared collapsed and case kept. Chunk IDs and ordinals are never labels, as they change with the chunker's limits, so the same questions score another chunking (S2-14b). An anchor found in no chunk, or a document with no chunk the reader can see, stops the run (`UnresolvedAnchor`) before the first search: a wrong label is never scored as a miss.
+
+**How it runs.** On demand, as a reader role (viewer by default) with an identity made in code, not signed in: the database applies that role's rules as for any user. Every search goes through `knowledge.search.search` under row-level security with no cache, so the numbers describe retrieval, not Redis. Three modes: hybrid (the settings as given), vector-only (`weight_text` 0) and text-only (`weight_vector` 0). Abstention asks the real evidence gate (S2-9) at the configured threshold: the retrieval questions should be answered, the off-corpus questions refused. Questions a reader may not see are tested on the fixture corpus only, as every real source is readable by every reading role.
+
+**Metrics.** A question's rank is where the first relevant chunk appears. Hit@1, 3, 5 and 8, MRR, and nDCG@8 with binary relevance, overall, by source and by style (asked by name or by symptom); abstention precision and recall, with no value where nothing was refused or nothing should be. `top_k` must be at least 8.
+
+**The report** records the date in UTC, the model and its dimensions, the chunker version and the chunking as stored, the corpus generation, each source's commit, the retrieval settings and the role asked as, then the numbers and only the mistakes. There is no pass/fail threshold: a report is a measurement, and a change to retrieval is judged against the last one. The first, `eval/reports/2027-01-01-baseline.md` (S2-14a), found full text lowering hybrid below vector alone, the reason for S2-14c.
+
 ## 8. Database
 
 **Host and pooling.** Supabase Postgres with pgvector (ADR-0003). SQLAlchemy 2 async with psycopg 3. The app connects as `remitops_app` through Supavisor's transaction pooler (port 6543, login `remitops_app.<project-ref>`), which does not support prepared statements, so the engine sets `prepare_threshold=None`. Migrations connect as `remitops_migrator` through the session pooler or the direct connection. Every unit of work is one transaction. Local development and CI use a `pgvector/pgvector` container instead.
@@ -628,7 +641,7 @@ All routes are under `/api/v1`, need a session, and return errors as `applicatio
 | Integration | Supabase API roles (`anon`, `authenticated`) cannot see or read any table in the `remitops` schema; graph projection and rebuild, Cypher templates against a real Neo4j, traversal limited to the allowed set; cache invalidation on ingest, ACL change and model switch; RLS policies per table and role, BFF flows against a real Keycloak, Celery tasks, the hybrid search SQL | pytest with Docker Compose services; a pgvector container in CI |
 | Contract | RemitOps ↔ simulator HTTP contracts | Pydantic schemas shared through generated OpenAPI clients |
 | End to end | Each role's user stories in the browser | Playwright |
-| Evaluation | PRD §8 suites | `eval/` runner, recorded model responses for CI |
+| Evaluation | PRD §8 suites; retrieval and abstention (§7.3) | `python -m remitops.evaluation` over `eval/datasets/`, reports in `eval/reports/`; recorded model responses for CI |
 
 Recorded responses: the model gateway can run in `record` or `replay` mode, keyed by prompt version, model and message hash. Pull-request CI uses `replay`, so the leak gate is deterministic and free. Scheduled and on-demand runs use live providers.
 
