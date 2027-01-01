@@ -52,7 +52,15 @@ def policy() -> Policy:
         ("auditor", Role(capabilities=INVESTIGATE | {"audit.read"})),
         (
             "admin",
-            Role(capabilities={"audit.read", "admin.users", "admin.policy", "admin.workers"}),
+            Role(
+                capabilities={
+                    "audit.read",
+                    "admin.users",
+                    "admin.policy",
+                    "admin.workers",
+                    "admin.metrics",
+                }
+            ),
         ),
     ],
 )

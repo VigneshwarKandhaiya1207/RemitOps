@@ -1,0 +1,16 @@
+# Prometheus (observability overlay): stores the metrics the OpenTelemetry Collector pushes to its
+# OTLP receiver (--web.enable-otlp-receiver). It scrapes nothing, not even itself, and publishes
+# no port: Grafana, behind the edge, is its only reader.
+#
+# Names as Prometheus writes them: remitops.retrieval_cache.lookups becomes
+# remitops_retrieval_cache_lookups_total; service.name becomes the job label and
+# service.instance.id, one per process, the instance label.
+
+otlp:
+  # Kept as a label on every series, so a dashboard can tell environments apart.
+  promote_resource_attributes: [deployment.environment.name]
+
+storage:
+  tsdb:
+    # Pushed points can arrive a little late (each process sends every 15 s, through a batch).
+    out_of_order_time_window: 30m

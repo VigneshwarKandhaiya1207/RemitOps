@@ -1,4 +1,5 @@
-"""GET /auth/verify: Traefik asks it, before every request to Flower, whether to let it through.
+"""GET /auth/verify: Traefik asks it, before every request to Flower or Grafana, whether to let
+it through.
 
 Traefik's ForwardAuth sends the browser's cookies and says what was asked for in X-Forwarded-*
 headers. A 2xx lets the request through; any other answer goes back to the browser as it is.
@@ -19,6 +20,7 @@ from tests.unit.harness.test_decisions import CAPABILITIES
 
 POLICY = load_policy(Path(__file__).resolve().parents[3] / "policy" / "policy.yaml")
 FLOWER = {"X-Forwarded-Method": "GET", "X-Forwarded-Uri": "/ops/flower/workers?refresh=1"}
+GRAFANA = {"X-Forwarded-Method": "POST", "X-Forwarded-Uri": "/ops/grafana/api/ds/query"}
 
 
 class Site:
@@ -77,6 +79,31 @@ async def test_every_other_role_is_refused(site: Site, role: str) -> None:
 
     assert response.status_code == 403
     assert response.json() == {"detail": "Not allowed for your role"}
+
+
+# --- Grafana: its own capability, also admin's alone -------------------------------------------
+
+
+async def test_an_admin_gets_through_to_grafana(site: Site) -> None:
+    site.sign_in("admin")
+
+    assert (await site.verify("?capability=admin.metrics", GRAFANA)).status_code == 204
+
+
+@pytest.mark.parametrize("role", [role for role in CAPABILITIES if role != "admin"])
+async def test_every_other_role_is_refused_grafana(site: Site, role: str) -> None:
+    site.sign_in(role)
+
+    assert (await site.verify("?capability=admin.metrics", GRAFANA)).status_code == 403
+
+
+async def test_someone_not_signed_in_is_sent_from_grafana_to_sign_in_and_back(site: Site) -> None:
+    headers = {"X-Forwarded-Method": "GET", "X-Forwarded-Uri": "/ops/grafana/d/caches"}
+
+    response = await site.verify("?capability=admin.metrics", headers)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/auth/login?next=%2Fops%2Fgrafana%2Fd%2Fcaches"
 
 
 # --- Someone not signed in ---------------------------------------------------------------------

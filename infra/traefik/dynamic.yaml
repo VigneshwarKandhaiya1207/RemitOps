@@ -2,6 +2,7 @@
 #
 #   https://remitops.localhost             -> the API (and, later, the web app)
 #   https://remitops.localhost/ops/flower  -> Flower, for admin only and read-only
+#   https://remitops.localhost/ops/grafana -> Grafana, for admin only, as a Viewer
 #   https://auth.remitops.localhost        -> Keycloak
 #
 # TLS ends here; the services behind it are reached over Compose's internal network and are not
@@ -31,6 +32,19 @@ http:
       entryPoints: [websecure]
       service: flower
       middlewares: [flower-auth, flower-headers]
+      tls: {}
+
+    # Grafana (observability overlay), like Flower: on the app's host, every request checked by
+    # the API first, for its own capability. Every method is routed, because Grafana's panels ask
+    # for their data with POST; whoever gets through is Grafana's anonymous Viewer, which can
+    # change nothing. The session cookie is SameSite=Strict, so a POST started by another site
+    # carries no session and is sent to sign in. Without the overlay, an admin gets a 502 here.
+    grafana:
+      rule: "Host(`remitops.localhost`) && PathPrefix(`/ops/grafana`)"
+      priority: 1000
+      entryPoints: [websecure]
+      service: grafana
+      middlewares: [grafana-auth, grafana-headers]
       tls: {}
 
     identity:
@@ -85,6 +99,26 @@ http:
           Server: ""
           X-Powered-By: ""
 
+    # As flower-auth, for Grafana's own capability.
+    grafana-auth:
+      forwardAuth:
+        address: http://api:8000/auth/verify?capability=admin.metrics
+        preserveLocationHeader: true
+        addAuthCookiesToResponse: [__Host-remitops_session]
+
+    # Grafana's pages use their own scripts and styles, which our Content-Security-Policy would
+    # block; everything else still applies.
+    grafana-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        frameDeny: true
+        contentTypeNosniff: true
+        referrerPolicy: no-referrer
+        customResponseHeaders:
+          Server: ""
+          X-Powered-By: ""
+
     # Keycloak sends its own Content-Security-Policy, made for its login pages; adding ours would
     # break them. Everything else still applies.
     identity-headers:
@@ -110,6 +144,10 @@ http:
       loadBalancer:
         servers:
           - url: http://flower:5555
+    grafana:
+      loadBalancer:
+        servers:
+          - url: http://grafana:3000
 
 tls:
   # Issued by the local CA (the certs service) for both host names; never committed.
