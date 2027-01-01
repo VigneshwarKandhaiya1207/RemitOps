@@ -24,7 +24,7 @@ CAPABILITIES = {
     "service_owner": INVESTIGATE | {"chat.use"},
     "change_approver": INVESTIGATE | {"chat.use"},
     "auditor": INVESTIGATE | {"chat.use", "audit.read"},
-    "admin": {"audit.read", "admin.users", "admin.policy", "admin.workers"},
+    "admin": {"audit.read", "admin.users", "admin.policy", "admin.workers", "admin.metrics"},
 }
 ANY, OWNED = "any_service", "owned_services"
 

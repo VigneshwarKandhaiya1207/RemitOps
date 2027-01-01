@@ -34,6 +34,10 @@ class Browser:
         sent = {name.replace("_", "-"): value for name, value in headers.items()}
         return self._keep(self._http.post(url, data=dict(form), headers=sent))
 
+    def post_json(self, url: str, body: object, **headers: str) -> httpx2.Response:
+        sent = {name.replace("_", "-"): value for name, value in headers.items()}
+        return self._keep(self._http.post(url, json=body, headers=sent))
+
     def cookie(self, name: str) -> str | None:
         return self._http.cookies.get(name)
 

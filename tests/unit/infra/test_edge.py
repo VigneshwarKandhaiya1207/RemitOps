@@ -198,6 +198,7 @@ def test_responses_do_not_reveal_the_server_software(host: str) -> None:
         ("api", "http://api:8000"),
         ("keycloak", "http://keycloak:8080"),
         ("flower", "http://flower:5555"),
+        ("grafana", "http://grafana:3000"),
     ],
 )
 def test_services_point_at_the_internal_compose_addresses(service: str, url: str) -> None:
@@ -217,8 +218,8 @@ def flower() -> dict[str, Any]:
     return found
 
 
-def test_the_only_routers_are_the_app_keycloak_and_flower() -> None:
-    assert set(dynamic()["http"]["routers"]) == {"app", "identity", "flower"}
+def test_the_only_routers_are_the_app_keycloak_flower_and_grafana() -> None:
+    assert set(dynamic()["http"]["routers"]) == {"app", "identity", "flower", "grafana"}
 
 
 def test_flower_is_reached_only_by_reading_requests_under_its_prefix() -> None:
@@ -267,6 +268,56 @@ def test_the_api_is_not_told_to_trust_forwarded_headers_from_the_browser() -> No
 
 def test_flower_pages_cannot_be_framed_and_name_no_server() -> None:
     names = flower()["middlewares"]
+    found = [middleware(n)["headers"] for n in names if "headers" in middleware(n)]
+    assert len(found) == 1
+    headers = found[0]
+
+    assert headers["stsSeconds"] == ONE_YEAR
+    assert headers["frameDeny"] is True
+    assert headers["contentTypeNosniff"] is True
+    assert headers["referrerPolicy"] == "no-referrer"
+    assert headers["customResponseHeaders"] == {"Server": "", "X-Powered-By": ""}
+
+
+# --- Grafana -----------------------------------------------------------------------------------
+#
+# Like Flower: on the app's host, and every request checked by the API first, for its own
+# capability. Every method is routed, because Grafana's panels ask for their data with POST; what
+# a request may do is then Grafana's anonymous Viewer role, which cannot change anything
+# (test_compose.py checks those settings).
+
+
+def grafana() -> dict[str, Any]:
+    found: dict[str, Any] = dynamic()["http"]["routers"]["grafana"]
+    return found
+
+
+def test_grafana_is_reached_under_its_prefix_on_the_apps_host_over_https() -> None:
+    assert grafana()["rule"] == f"Host(`{APP_HOST}`) && PathPrefix(`/ops/grafana`)"
+    assert grafana()["entryPoints"] == ["websecure"]
+    assert "tls" in grafana()
+    assert grafana()["service"] == "grafana"
+
+
+def test_grafana_requests_go_to_grafana_not_to_the_app() -> None:
+    app = router(APP_HOST)
+
+    assert grafana()["priority"] > app.get("priority", len(app["rule"]))
+
+
+def test_every_grafana_request_is_checked_by_the_api_first_for_its_own_capability() -> None:
+    assert grafana()["middlewares"][0] == "grafana-auth"
+    auth = middleware("grafana-auth")["forwardAuth"]
+
+    assert auth["address"] == "http://api:8000/auth/verify?capability=admin.metrics"
+    assert auth["preserveLocationHeader"] is True
+    assert auth["addAuthCookiesToResponse"] == [SessionSettings.model_fields["cookie_name"].default]
+    assert auth.get("trustForwardHeader", False) is False
+    assert auth.get("forwardBody", False) is False
+
+
+def test_grafana_pages_cannot_be_framed_and_name_no_server() -> None:
+    names = grafana()["middlewares"]
     found = [middleware(n)["headers"] for n in names if "headers" in middleware(n)]
     assert len(found) == 1
     headers = found[0]

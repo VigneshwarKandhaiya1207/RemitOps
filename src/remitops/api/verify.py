@@ -1,6 +1,7 @@
 """GET /auth/verify: whether the browser behind a request may reach a tool behind the edge.
 
-Traefik's ForwardAuth calls it, inside Compose's network, before every request to Flower. It sends
+Traefik's ForwardAuth calls it, inside Compose's network, before every request to Flower
+(admin.workers) or Grafana (admin.metrics). It sends
 the browser's cookies, and what was asked for in X-Forwarded-Method and X-Forwarded-Uri. A 2xx
 lets the request through; any other answer goes back to the browser as it is. The edge never
 routes /auth/verify itself, so a browser cannot call it.
@@ -31,7 +32,7 @@ from remitops.identity.login import safe_return_path
 from remitops.identity.principal import Principal
 
 # What may be asked about: each guards a tool behind the edge.
-GUARDS: frozenset[Capability] = frozenset({"admin.workers"})
+GUARDS: frozenset[Capability] = frozenset({"admin.workers", "admin.metrics"})
 NO_STORE = {"Cache-Control": "no-store"}
 
 log = structlog.get_logger(__name__)

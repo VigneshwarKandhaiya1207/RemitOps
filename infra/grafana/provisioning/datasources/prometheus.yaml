@@ -1,0 +1,12 @@
+# Grafana's only data source: Prometheus, on Compose's network. Grafana asks it (proxy access);
+# the browser never does, and Prometheus has no port of its own to ask.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

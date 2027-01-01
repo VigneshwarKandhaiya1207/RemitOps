@@ -102,7 +102,13 @@ def test_an_admin_never_operates(
 ) -> None:
     grant = effective(with_roles(person, person.roles | {"admin"}), agent, policy)
 
-    assert grant.capabilities <= {"audit.read", "admin.users", "admin.policy", "admin.workers"}
+    assert grant.capabilities <= {
+        "audit.read",
+        "admin.users",
+        "admin.policy",
+        "admin.workers",
+        "admin.metrics",
+    }
     assert not grant.propose
     assert not can_approve(grant, proposal)
 
@@ -114,7 +120,12 @@ def test_nobody_else_ever_manages(
 ) -> None:
     grant = effective(with_roles(person, person.roles - {"admin"}), agent, policy)
 
-    assert not grant.capabilities & {"admin.users", "admin.policy", "admin.workers"}
+    assert not grant.capabilities & {
+        "admin.users",
+        "admin.policy",
+        "admin.workers",
+        "admin.metrics",
+    }
 
 
 # --- Agents only take away -------------------------------------------------------------------

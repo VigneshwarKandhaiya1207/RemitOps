@@ -1,0 +1,11 @@
+# Dashboards are the JSON files in infra/grafana/dashboards, mounted read-only. They are changed
+# by changing the files: Grafana can neither save nor delete them.
+apiVersion: 1
+
+providers:
+  - name: remitops
+    type: file
+    allowUiUpdates: false
+    disableDeletion: true
+    options:
+      path: /etc/grafana/dashboards

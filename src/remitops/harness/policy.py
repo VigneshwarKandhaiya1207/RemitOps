@@ -27,6 +27,7 @@ Capability = Literal[
     "admin.users",
     "admin.policy",
     "admin.workers",  # watching the background workers in Flower, read-only
+    "admin.metrics",  # reading the dashboards in Grafana, as a Viewer
 ]
 Risk = Literal["low", "medium", "high"]
 Scope = Literal["any_service", "owned_services"]
@@ -34,7 +35,9 @@ AgentKind = Literal["chat", "workflow"]
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 
 ADMIN = "admin"
-MANAGING: frozenset[Capability] = frozenset({"admin.users", "admin.policy", "admin.workers"})
+MANAGING: frozenset[Capability] = frozenset(
+    {"admin.users", "admin.policy", "admin.workers", "admin.metrics"}
+)
 ADMIN_MAY: frozenset[Capability] = MANAGING | {"audit.read"}
 
 
