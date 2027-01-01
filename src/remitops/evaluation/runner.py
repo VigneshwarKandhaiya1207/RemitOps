@@ -38,6 +38,7 @@ from remitops.knowledge.embeddings import EmbeddingProvider
 from remitops.knowledge.search import SearchResult, search
 
 type Mode = Literal["hybrid", "vector", "text"]
+MODES: tuple[Mode, ...] = ("hybrid", "vector", "text")  # in the order reports list them
 # What search takes to embed a question with the active model, as the API passes it.
 type ProviderFor = Callable[[RegisteredModel], Awaitable[EmbeddingProvider]]
 
@@ -200,6 +201,49 @@ async def run_abstention(
         [outcome.abstained for outcome in outcomes],
     )
     return AbstentionReport(scores=scores, outcomes=tuple(outcomes))
+
+
+async def run_sets(
+    engine: AsyncEngine,
+    reader: Asker,
+    retrieval_set: RetrievalSet,
+    no_source: Sequence[str],
+    *,
+    capabilities: AbstractSet[str],
+    provider_for: ProviderFor,
+    provider_kind: str,
+    redactor: Redactor,
+    settings: RetrievalSettings,
+) -> tuple[tuple[RetrievalReport, ...], AbstentionReport]:
+    """Retrieval in every mode, then abstention: the retrieval questions should be answered."""
+    modes = tuple(
+        [
+            await run_retrieval(
+                engine,
+                reader,
+                retrieval_set,
+                capabilities=capabilities,
+                provider_for=provider_for,
+                provider_kind=provider_kind,
+                redactor=redactor,
+                settings=settings,
+                mode=mode,
+            )
+            for mode in MODES
+        ]
+    )
+    abstention = await run_abstention(
+        engine,
+        reader,
+        answerable=[question.question for question in retrieval_set.questions],
+        no_source=no_source,
+        capabilities=capabilities,
+        provider_for=provider_for,
+        provider_kind=provider_kind,
+        redactor=redactor,
+        settings=settings,
+    )
+    return modes, abstention
 
 
 async def _chunks_of(

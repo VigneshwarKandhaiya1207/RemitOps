@@ -98,6 +98,9 @@ class KnowledgeSettings(_Group):
     chunk_overlap: float = Field(default=0.15, ge=0, lt=0.5)  # a share of the target
     chunk_merge_below_tokens: int = Field(default=100, ge=0)
     chunk_code_max_tokens: int = Field(default=1500, ge=1)  # code is cut only above this
+    # The title and heading path embedded in front of each chunk (ADR-0004, rule 7). Off only to
+    # measure what it is worth (S2-14b): the cuts and the full-text index stay the same.
+    chunk_heading_prefix: bool = True
 
     @model_validator(mode="after")
     def _limits_fit_together(self) -> Self:

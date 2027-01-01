@@ -26,6 +26,8 @@ class RunInfo:
     settings: RetrievalSettings
     reader: str  # the role the questions were asked as
     chunking: tuple[str, ...] = ()  # how the stored documents were chunked, as recorded
+    chunks: int | None = None  # how many chunks the reader could read (S2-14b)
+    heading_prefix: bool | None = None  # whether chunks were embedded with it (S2-14b)
 
 
 def render(
@@ -45,9 +47,10 @@ def render(
         f"| Embedding model | {info.model} ({info.dimensions} dimensions) |",
         f"| Chunker version | {info.chunker_version} |",
         *(f"| Chunking, as stored | `{chunking}` |" for chunking in info.chunking),
+        *_measured(info),
         f"| Corpus generation | {info.generation} |",
         *(f"| Source `{name}` | commit `{sha}` |" for name, sha in sorted(info.commits.items())),
-        f"| Retrieval settings | `{_settings(info.settings)}` |",
+        f"| Retrieval settings | `{settings_line(info.settings)}` |",
         f"| Asked as | {info.reader}, under row-level security, with no cache |",
         "",
         "## Question sets",
@@ -93,8 +96,8 @@ def render(
         f"| Should be refused | {abstention.scores.should_abstain} |",
         f"| Refused | {abstention.scores.abstained} |",
         f"| Refused correctly | {abstention.scores.correct} |",
-        f"| Precision | {_value(abstention.scores.precision)} |",
-        f"| Recall | {_value(abstention.scores.recall)} |",
+        f"| Precision | {value(abstention.scores.precision)} |",
+        f"| Recall | {value(abstention.scores.recall)} |",
         f"| Answerable answered | {abstention.scores.answered} of {abstention.scores.answerable} |",
         "",
         "## Mistakes",
@@ -103,6 +106,36 @@ def render(
     lines += _missed(retrieval)
     lines += _wrongly_decided(abstention)
     return "\n".join(lines).rstrip("\n") + "\n"  # one final newline, as committed files end
+
+
+def read_overall(report: str) -> dict[str, tuple[float, float]]:
+    """Each mode's Hit@8 and MRR, from the overall table of a report render wrote."""
+    lines = report.splitlines()
+    start = lines.index(_header("Mode")) + 2  # past the header and its rule
+    found: dict[str, tuple[float, float]] = {}
+    for line in lines[start:]:
+        if not line.startswith("| "):
+            break
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        # mode, questions, Hit@k for each k, MRR, nDCG
+        found[cells[0]] = (float(cells[1 + len(K)]), float(cells[2 + len(K)]))
+    return found
+
+
+def _measured(info: RunInfo) -> list[str]:
+    """The rows a sweep's run adds; a report that did not measure them has neither."""
+    rows = []
+    if info.chunks is not None:
+        rows.append(f"| Chunks read | {info.chunks:,} |")
+    if info.heading_prefix is not None:
+        rows.append(f"| Heading prefix | {_prefix(info.heading_prefix)} |")
+    return rows
+
+
+def _prefix(embedded: bool) -> str:
+    if embedded:
+        return "embedded; full text indexes the headings"
+    return "not embedded; full text still indexes the headings"
 
 
 def _missed(retrieval: Sequence[RetrievalReport]) -> list[str]:
@@ -135,7 +168,7 @@ def _wrongly_decided(abstention: AbstentionReport) -> list[str]:
         "|---|---|---|---|",
         *(
             f"| {o.question} | {_decision(o.expected_abstain)} | {_decision(o.abstained)} "
-            f"| {_value(o.best_similarity)} |"
+            f"| {value(o.best_similarity)} |"
             for o in wrong
         ),
         "",
@@ -152,11 +185,11 @@ def _rule(leading: int) -> str:
 
 
 def _numbers(summary: Summary) -> str:
-    hits = " | ".join(_value(summary.hit_at[k]) for k in K)
-    return f"{summary.count} | {hits} | {_value(summary.mrr)} | {_value(summary.ndcg)} |"
+    hits = " | ".join(value(summary.hit_at[k]) for k in K)
+    return f"{summary.count} | {hits} | {value(summary.mrr)} | {value(summary.ndcg)} |"
 
 
-def _value(number: float | None) -> str:
+def value(number: float | None) -> str:
     return "n/a" if number is None else f"{number:.3f}"
 
 
@@ -164,7 +197,7 @@ def _decision(abstain: bool) -> str:
     return "refuse" if abstain else "answer"
 
 
-def _settings(settings: RetrievalSettings) -> str:
+def settings_line(settings: RetrievalSettings) -> str:
     return (
         f"top_k={settings.top_k} k_candidates={settings.k_candidates} rrf_k={settings.rrf_k} "
         f"weight_vector={settings.weight_vector} weight_text={settings.weight_text} "

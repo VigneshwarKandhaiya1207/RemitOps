@@ -29,6 +29,7 @@ from remitops.harness.redaction import Redactor, load_redactor
 from remitops.knowledge.chunking import (
     CHUNKER_VERSION,
     DEFAULT_LIMITS,
+    NO_PREFIX,
     SEPARATOR,
     ChunkLimits,
     ChunkLinks,
@@ -40,12 +41,19 @@ from remitops.knowledge.chunking import (
 from remitops.knowledge.github import FetchedFile, title_of
 
 
-def chunking_key(limits: ChunkLimits, tokens: str = "estimate") -> str:
-    """Everything a document's chunks depend on, besides its text and the redaction."""
-    return (
+def chunking_key(
+    limits: ChunkLimits, tokens: str = "estimate", *, heading_prefix: bool = True
+) -> str:
+    """Everything a document's chunks depend on, besides its text and the redaction.
+
+    The heading prefix is named only when it is off, so the default key, and every document
+    stored with it, stays as it was.
+    """
+    key = (
         f"chunker={CHUNKER_VERSION};target={limits.target_tokens};overlap={limits.overlap};"
         f"merge={limits.merge_below_tokens};code={limits.code_max_tokens};tokens={tokens}"
     )
+    return key if heading_prefix else f"{key};{NO_PREFIX}"
 
 
 @dataclass(frozen=True)
@@ -54,7 +62,9 @@ class PreparedChunk:
     heading_path: tuple[str, ...]
     heading_text: str  # the path as embedded and indexed for full text
     content: str
-    content_hash: str  # SHA-256 of the embedded text: the heading text, a blank line, the content
+    # SHA-256 of the embedded text: the heading text, a blank line, the content; or the content
+    # alone, when the heading prefix is off
+    content_hash: str
 
 
 @dataclass(frozen=True)
@@ -100,11 +110,14 @@ class Preparer:
         limits: ChunkLimits = DEFAULT_LIMITS,
         count: TokenCounter = estimate_tokens,
         tokens: str = "estimate",
+        *,
+        heading_prefix: bool = True,
     ) -> None:
         self.redactor = redactor
         self.limits = limits
         self.count = count
-        self.chunking = chunking_key(limits, tokens)
+        self.heading_prefix = heading_prefix
+        self.chunking = chunking_key(limits, tokens, heading_prefix=heading_prefix)
         self.redaction = redactor.version
 
     @property
@@ -122,7 +135,9 @@ class Preparer:
                     heading_path=chunk.heading_path,
                     heading_text=SEPARATOR.join(chunk.heading_path),
                     content=chunk.content,
-                    content_hash=_sha256(embedded_text(chunk)),
+                    content_hash=_sha256(
+                        embedded_text(chunk) if self.heading_prefix else chunk.content
+                    ),
                 )
                 for chunk in split.chunks
             ),
@@ -161,7 +176,9 @@ def preparer(knowledge: KnowledgeSettings, redaction_path: Path) -> Preparer:
         merge_below_tokens=knowledge.chunk_merge_below_tokens,
         code_max_tokens=knowledge.chunk_code_max_tokens,
     )
-    return Preparer(load_redactor(redaction_path), limits)
+    return Preparer(
+        load_redactor(redaction_path), limits, heading_prefix=knowledge.chunk_heading_prefix
+    )
 
 
 def stale(
