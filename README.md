@@ -157,6 +157,16 @@ docker rm -f remitops-pg-it remitops-redis-it   # when you are done
 
 Without `REMITOPS_TEST_ADMIN_URL` the Postgres tests are skipped, and without `REMITOPS_TEST_REDIS_URL` the Redis tests; skipped, not failed. CI always runs both.
 
+**The Data API boundary** on a hosted Supabase project: the same check the integration tests run, read-only, as the administrator. It prints what each API role could reach, and what it could not check, and exits 1 on any finding. Pass the URL for this one command, with the session pooler (port 5432), rather than exporting it:
+
+```bash
+read -rs ADMIN_URL   # postgresql+psycopg://postgres.<project>:<password>@<pooler-host>:5432/postgres
+REMITOPS_BOOTSTRAP_ADMIN_URL="$ADMIN_URL" uv run python -m remitops.core.data_api_boundary
+unset ADMIN_URL
+```
+
+Supabase keeps the Data API's exposed schemas outside Postgres, so check them in the project's settings: `remitops` must not be among them. After an upgrade that adds a database role, run `python -m remitops.core.db_bootstrap` again before `alembic upgrade head`.
+
 **Platform smoke tests** check the running stack from the outside: liveness, readiness of every dependency, the trace path, the edge (redirects, TLS, strict SNI, security headers, body limit, internal paths not public), Keycloak (which flows each client may use, and what a demo user's tokens contain), signing in end to end (the session created, no token sent to the browser, replayed and foreign callbacks refused), refreshing (a removed role disappears, a disabled user is refused) and signing out, by the user and by Keycloak. The refresh and Keycloak sign-out tests create a temporary Keycloak user and delete it afterwards. HTTPS is always verified against the local CA, never switched off. Each trace test sends its own W3C `traceparent`, so it knows exactly which trace to look up in Jaeger. They are selected with `-m platform`, also when you name a test file.
 
 ```bash
