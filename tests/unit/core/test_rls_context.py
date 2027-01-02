@@ -130,6 +130,9 @@ DIRECT = {
     "audit/verify.py": 1,  # the verifier command, run by an operator
     "core/db.py": 1,  # as_user itself
     "core/db_bootstrap.py": 1,  # creates the roles, as the administrator
+    # The Data API boundary check (S2-15), as the administrator: reads the catalog in a
+    # read-only transaction that is always rolled back.
+    "core/data_api_boundary.py": 1,
     "core/resources.py": 1,  # the readiness check: SELECT 1
     "harness/policy_versions.py": 1,  # policy_versions, recorded at deployment
     # sources and source_readers, written at deployment as the migrator. A removed source takes
