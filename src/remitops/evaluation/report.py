@@ -201,5 +201,6 @@ def settings_line(settings: RetrievalSettings) -> str:
     return (
         f"top_k={settings.top_k} k_candidates={settings.k_candidates} rrf_k={settings.rrf_k} "
         f"weight_vector={settings.weight_vector} weight_text={settings.weight_text} "
+        f"weight_text_without_names={settings.weight_text_without_names} "
         f"min_relevance={dict(settings.min_relevance)} min_sources={settings.min_sources}"
     )

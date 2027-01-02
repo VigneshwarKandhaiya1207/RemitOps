@@ -84,6 +84,7 @@ def test_the_report_says_when_in_utc_and_with_what() -> None:
     assert "top_k=8" in text
     assert "weight_vector=1.0" in text
     assert "weight_text=0.5" in text
+    assert "weight_text_without_names=0.0" in text  # S2-14e: the text weight without a name
 
 
 def test_the_report_says_what_the_sets_are_and_who_wrote_them() -> None:

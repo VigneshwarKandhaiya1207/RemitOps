@@ -67,6 +67,22 @@ def test_a_name_is_matched_as_itself_or_as_all_its_parts(name: str, term: str) -
     assert query.names == term
 
 
+@pytest.mark.parametrize(("word", "term"), [("CPUs", "cpus"), ("PVCs", "pvcs"), ("IPs", "ips")])
+def test_a_plural_after_capitals_is_one_word_not_a_name(word: str, term: str) -> None:
+    # "CPUs" is the plural of CPU, not the parts "CPU" and "s" (S2-14e): read as a name, a
+    # question by symptom would be weighed as one asked by name.
+    query = built(f"Pods asking for dedicated {word} are rejected")
+
+    assert query.either == f"pods | asking | for | dedicated | {term} | are | rejected"
+    assert query.names is None
+
+
+def test_a_plural_inside_a_name_stays_with_its_capitals() -> None:
+    query = built("What does PVCsPending mean?")
+
+    assert query.names == "(pvcspending | (pvcs & pending))"
+
+
 def test_every_name_in_the_question_is_needed_for_the_names_tier() -> None:
     query = built("Is KubePodCrashLooping caused by KubeNodeUnreachable?")
 
@@ -157,6 +173,7 @@ def test_a_word_longer_than_any_runbook_word_is_dropped() -> None:
 
 
 def test_the_ranking_code_is_raised_with_the_text_query() -> None:
-    # A result cached under the OR-only rule must never be served under the new one: the code
-    # is part of every key's ranking digest (retrieval_cache.key).
-    assert RANKING_CODE == "2"
+    # A result cached under an older rule must never be served under a newer one: the code is
+    # part of every key's ranking digest (retrieval_cache.key). 2: text matches in tiers
+    # (S2-14c); 3: the plural rule and the text weight chosen per question (S2-14e).
+    assert RANKING_CODE == "3"

@@ -12,7 +12,8 @@ answers could rank far below the candidates kept. So a question becomes three qu
 
 A name is a word with parts inside it: capitals after lowercase letters, a run of capitals before
 a capitalised word, or digits. It is matched as itself or as all of its parts:
-"(kubepodcrashlooping | (kube & pod & crash & looping))".
+"(kubepodcrashlooping | (kube & pod & crash & looping))". A lowercase "s" after two or more
+capitals is a plural ("CPUs", "PVCs"), part of the capitals, not a part of its own (S2-14e).
 
 Only ASCII letters and digits are kept, lowercased; anything else separates words. So the queries
 hold nothing but words, "&", "|" and balanced parentheses, whatever the question, and they are
@@ -27,9 +28,9 @@ MAX_TERMS = 32  # a question's first terms; a name is one term
 MAX_WORD = 64  # longer words are dropped: longer than any word a runbook is searched by
 
 _WORD = re.compile(r"[A-Za-z0-9]+")
-# A run of capitals not followed by a lowercase letter ("GRPC" in "GRPCRequests"), a word with at
-# most one leading capital ("Kube", "etcd"), or digits.
-_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+# A plural of capitals ("CPUs"), a run of capitals not followed by a lowercase letter ("GRPC" in
+# "GRPCRequests"), a word with at most one leading capital ("Kube", "etcd"), or digits.
+_PART = re.compile(r"[A-Z]{2,}s(?![a-z])|[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 
 @dataclass(frozen=True)

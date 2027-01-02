@@ -52,6 +52,7 @@ def key_with(**changes: Any) -> str:
         {"settings": RetrievalSettings(rrf_k=30)},
         {"settings": RetrievalSettings(weight_vector=2.0)},
         {"settings": RetrievalSettings(weight_text=1.0)},
+        {"settings": RetrievalSettings(weight_text_without_names=0.25)},
         {"policy_version": "2026-12-01.2"},
         {"user": replace(SAM, subject="sam-twin-subject")},  # same roles and teams (decision 3)
         {"user": replace(SAM, roles=frozenset({"responder", "service_owner"}))},
@@ -67,6 +68,7 @@ def key_with(**changes: Any) -> str:
         "rrf_k",
         "weight_vector",
         "weight_text",
+        "weight_text_without_names",
         "policy",
         "subject",
         "roles",
