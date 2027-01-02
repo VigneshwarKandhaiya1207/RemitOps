@@ -459,11 +459,14 @@ def test_an_embedding_run_has_a_budget(env: pytest.MonkeyPatch) -> None:
 # --- Retrieval (S2-8a) -------------------------------------------------------------------------
 
 
-def test_retrieval_fuses_both_lists_with_equal_weights_by_default(env: pytest.MonkeyPatch) -> None:
+def test_retrieval_weighs_the_text_list_half_by_default(env: pytest.MonkeyPatch) -> None:
     retrieval = load().retrieval
 
     assert (retrieval.top_k, retrieval.k_candidates, retrieval.rrf_k) == (8, 50, 60)
-    assert (retrieval.weight_vector, retrieval.weight_text) == (1.0, 1.0)
+    # Set from evaluation (S2-14c): against equal weights, the text list at half weight raised
+    # hybrid MRR from 0.624 to 0.691 and Hit@1 from 0.483 to 0.567, lost no question asked by
+    # name, and left abstention as it was (eval/reports/2027-01-02-full-text-weight-0.5.md).
+    assert (retrieval.weight_vector, retrieval.weight_text) == (1.0, 0.5)
     assert retrieval.statement_timeout_ms == 3000
 
 

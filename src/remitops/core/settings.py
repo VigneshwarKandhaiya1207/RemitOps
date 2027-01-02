@@ -189,9 +189,12 @@ class RetrievalSettings(_Group):
     top_k: int = Field(default=8, ge=1, le=50)  # results returned
     k_candidates: int = Field(default=50, ge=1, le=1000)  # taken from each list before fusion
     rrf_k: int = Field(default=60, ge=1)
-    # Equal by default; set from evaluation results. A list weighted 0 is not searched at all.
+    # Set from evaluation results; a list weighted 0 is not searched at all. The text list weighs
+    # half (S2-14c): on symptom questions its matches are less reliable than the nearest vectors,
+    # and at half weight hybrid ranked better, losing no question asked by name
+    # (eval/reports/2027-01-02-full-text-weight-0.5.md).
     weight_vector: float = Field(default=1.0, ge=0, le=10)
-    weight_text: float = Field(default=1.0, ge=0, le=10)
+    weight_text: float = Field(default=0.5, ge=0, le=10)
     statement_timeout_ms: int = Field(default=3000, ge=1, le=60_000)
 
     # The evidence gate (S2-9, GRD-3, harness/guardrails.py). The best hit's cosine similarity must

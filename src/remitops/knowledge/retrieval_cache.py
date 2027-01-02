@@ -44,7 +44,9 @@ from remitops.core.settings import RetrievalSettings
 from remitops.knowledge.cache_metrics import Operation, count_unavailable
 
 FORMAT = 1  # the value's layout and the key's: raised when either changes
-RANKING_CODE = "1"  # raised whenever the search's SQL or fuse() ranks a question differently
+# Raised whenever the search's SQL or fuse() ranks a question differently. 2: text matches are
+# ordered in tiers (S2-14c).
+RANKING_CODE = "2"
 TTL_SECONDS = 600
 TIMEOUT_SECONDS = 0.5  # for each GET or SET: a slow cache must not slow the search down
 
