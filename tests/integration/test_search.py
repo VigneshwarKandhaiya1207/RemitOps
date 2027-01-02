@@ -26,6 +26,7 @@ from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
 from remitops.knowledge.registry import sync_registry
 from remitops.knowledge.search import SearchError, SearchResult, search
 from remitops.knowledge.sources import Source
+from remitops.knowledge.text_query import TextQuery, text_query
 from tests.fixtures.retrieval.record import GOLDEN, RUNBOOKS, chunk_texts, sha256
 from tests.integration.conftest import APP_PASSWORD, MIGRATOR_PASSWORD, url_for
 from tests.integration.test_ingest_write import (
@@ -329,6 +330,90 @@ async def test_a_question_of_stop_words_only_finds_nothing_by_text(
     result = await ask(app_engine, "what is it and how", weight_vector=0.0)
 
     assert result.hits == ()
+
+
+# --- Names and the order of text matches (S2-14c) ------------------------------------------------
+# Text only (the vector list weighted 0): no question is embedded, so no recording is needed.
+
+
+async def test_a_name_asked_as_one_word_finds_a_runbook_that_writes_it_as_words(
+    app_engine: AsyncEngine,
+) -> None:
+    # No runbook holds "ScrapeTargetsUnreachable"; operator-runbook.md says "scrape targets have
+    # been unreachable". Matched as one word only, the question found nothing.
+    result = await ask(app_engine, "What is ScrapeTargetsUnreachable?", weight_vector=0.0)
+
+    assert result.hits
+    assert Path(result.hits[0].path).name == "operator-runbook.md"
+    assert "scrape targets" in result.hits[0].content
+
+
+def tier(admin: Conn, chunk_id: str, query: TextQuery) -> int:
+    """0: matches every term; 1: every name; 2: only some term. As the administrator, who reads
+    every chunk: the tier depends on the chunk's text alone."""
+    row = admin.execute(
+        "SELECT tsv @@ to_tsquery('english', %s), tsv @@ to_tsquery('english', %s)"
+        " FROM remitops.chunks WHERE id = %s",
+        (query.every, query.names or query.every, chunk_id),
+    ).fetchone()
+    assert row is not None
+    every, names = row
+    return 0 if every else 1 if names else 2
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is ScrapeTargetsUnreachable?",
+        "How do I see pod logs in an ephemeral container?",
+        "KubeNodeUnreachable kubelet logs",
+        "Is KubeNodeUnreachable caused by ScrapeTargetsUnreachable?",
+    ],
+)
+async def test_a_chunk_with_every_word_ranks_above_one_with_every_name_above_one_with_some(
+    app_engine: AsyncEngine, admin: Conn, question: str
+) -> None:
+    query = text_query(question)
+    assert query is not None
+
+    result = await ask(app_engine, question, weight_vector=0.0, top_k=20)
+
+    ranked = sorted(result.hits, key=lambda hit: hit.text_rank or 0)
+    assert ranked and all(hit.text_rank is not None for hit in ranked)
+    tiers = [tier(admin, hit.chunk_id, query) for hit in ranked]
+    assert tiers == sorted(tiers), tiers
+
+
+async def test_a_name_never_reaches_a_runbook_the_user_cannot_read(
+    app_engine: AsyncEngine,
+) -> None:
+    # large-manifest.md is the payments team's. Its name, asked whole or in parts, finds it for
+    # Vera and nothing of it for Sam.
+    for question in ("What is ExampleWebRolloutStuck?", "example web rollout stuck"):
+        vera = await ask(app_engine, question, VERA, weight_vector=0.0)
+        sam = await ask(app_engine, question, SAM, weight_vector=0.0)
+
+        assert files(vera)[0] == "large-manifest.md"
+        assert set(files(sam)) <= set(STOREFRONT)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "'); DROP TABLE remitops.chunks; --",
+        "kube & !pod | (node) <-> crash:* 'quoted'",
+        "((((((((((KubeNodeUnreachable))))))))))",
+    ],
+)
+async def test_a_question_written_as_query_syntax_is_searched_as_words(
+    app_engine: AsyncEngine, admin: Conn, question: str
+) -> None:
+    before = admin.execute("SELECT count(*) FROM remitops.chunks").fetchone()
+
+    result = await ask(app_engine, question, weight_vector=0.0)
+
+    assert admin.execute("SELECT count(*) FROM remitops.chunks").fetchone() == before
+    assert all(hit.text_rank is not None for hit in result.hits)
 
 
 # --- What reaches the model ---------------------------------------------------------------------

@@ -51,7 +51,7 @@ def key_with(**changes: Any) -> str:
         {"settings": RetrievalSettings(k_candidates=40)},
         {"settings": RetrievalSettings(rrf_k=30)},
         {"settings": RetrievalSettings(weight_vector=2.0)},
-        {"settings": RetrievalSettings(weight_text=0.5)},
+        {"settings": RetrievalSettings(weight_text=1.0)},
         {"policy_version": "2026-12-01.2"},
         {"user": replace(SAM, subject="sam-twin-subject")},  # same roles and teams (decision 3)
         {"user": replace(SAM, roles=frozenset({"responder", "service_owner"}))},

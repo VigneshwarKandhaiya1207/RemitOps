@@ -27,8 +27,10 @@ each row by the user's teams, roles and capabilities before the code sees it (S2
    random ID: chunk IDs are made at ingestion, so the same corpus ingested twice would otherwise
    rank its ties differently.
 
-Full text matches any of the question's words (each stemmed, stop words dropped) and ranks with
-ts_rank_cd, headings weighing more than content (migration 0009). A list weighted 0 is not
+Full text matches any of the question's terms (each stemmed, stop words dropped), a name as
+itself or as all its parts, and ranks the chunks matching every term first, then those matching
+every name, each tier by ts_rank_cd, headings weighing more than content (text_query.py, migration
+0009). A list weighted 0 is not
 searched: with the vector list off, no question is embedded at all.
 
 With a retrieval cache (S2-11, retrieval_cache.py), the first transaction also reads the corpus
@@ -75,6 +77,7 @@ from remitops.knowledge.retrieval_cache import (
     key,
     normalized,
 )
+from remitops.knowledge.text_query import text_query
 from remitops.knowledge.vector_tables import checked
 
 READ = "runbook.read"
@@ -199,8 +202,10 @@ _ITERATIVE = text(
     " set_config('hnsw.ef_search', :ef_search, true)"
 )
 # The table name is checked by vector_tables.checked() before it is formatted in. The question's
-# vector and words are parameters. Each inner query orders by the index's own expression, so
-# HNSW and the GIN index can serve it; row-level security filters every row either reads.
+# vector and the three text queries (text_query.py) are parameters. Each inner query orders by
+# the index's own expression, so HNSW and the GIN index can serve it; row-level security filters
+# every row either reads. Text candidates are any term's matches, in tiers: every term, then
+# every name, then the rest, each by ts_rank_cd, so the 50 kept are the closest matches.
 _SEARCH = """
 WITH v AS (
     SELECT chunk_id,
@@ -214,15 +219,16 @@ WITH v AS (
         LIMIT :vector_limit
     ) nearest
 ), t AS (
-    SELECT id AS chunk_id, row_number() OVER (ORDER BY rank DESC, id) AS r
+    SELECT id AS chunk_id, row_number() OVER (ORDER BY tier, rank DESC, id) AS r
     FROM (
-        SELECT c.id, ts_rank_cd(c.tsv, q.words) AS rank
+        SELECT c.id, ts_rank_cd(c.tsv, q.either) AS rank,
+               CASE WHEN c.tsv @@ q.every THEN 0 WHEN c.tsv @@ q.names THEN 1 ELSE 2 END AS tier
         FROM remitops.chunks c,
-             (SELECT CAST(
-                 replace(CAST(plainto_tsquery('english', :words) AS text), ' & ', ' | ')
-                 AS tsquery) AS words) q
-        WHERE c.tsv @@ q.words
-        ORDER BY rank DESC, c.id
+             (SELECT to_tsquery('english', :either) AS either,
+                     to_tsquery('english', :every) AS every,
+                     to_tsquery('english', :names) AS names) q
+        WHERE c.tsv @@ q.either
+        ORDER BY tier, rank DESC, c.id
         LIMIT :text_limit
     ) matched
 )
@@ -232,6 +238,15 @@ FROM v FULL JOIN t ON t.chunk_id = v.chunk_id
 JOIN remitops.chunks c ON c.id = COALESCE(v.chunk_id, t.chunk_id)
 JOIN remitops.documents d ON d.id = c.document_id
 """
+
+
+def _text_parameters(words: str) -> dict[str, str]:
+    """The three text queries, bound as parameters. A question without a word gets empty ones,
+    which match nothing (its text list is not searched: text_limit is 0)."""
+    query = text_query(words)
+    if query is None:
+        return {"either": "", "every": "", "names": ""}
+    return {"either": query.either, "every": query.every, "names": query.names or query.every}
 
 
 async def _active(connection: AsyncConnection) -> RegisteredModel | None:
@@ -333,8 +348,12 @@ async def search(
                     {
                         "vector": vector,
                         "vector_limit": settings.k_candidates if vector is not None else 0,
-                        "words": words,
-                        "text_limit": settings.k_candidates if settings.weight_text > 0 else 0,
+                        **_text_parameters(words),
+                        "text_limit": (
+                            settings.k_candidates
+                            if settings.weight_text > 0 and text_query(words) is not None
+                            else 0
+                        ),
                     },
                 )
             ).all()
