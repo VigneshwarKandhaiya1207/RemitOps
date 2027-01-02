@@ -14,10 +14,10 @@ SECRET = "kubectl get secret prod-db -o yaml"  # what a hit's text could hold: n
 
 
 def hit(document: str, similarity: float | None, content: str | None = None) -> Evidence:
-    """A hit as the gate sees it: its document, its text's hash, its similarity."""
+    """A hit as the gate sees it: its document, its runbook text's key, its similarity."""
     return Evidence(
         document_id=document,
-        content_hash=content or f"hash-of-{document}",
+        text_key=content or f"hash-of-{document}",
         similarity=similarity,
     )
 

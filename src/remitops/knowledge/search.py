@@ -50,6 +50,7 @@ off), never the question.
 """
 
 import contextlib
+import hashlib
 import math
 import time
 import uuid
@@ -124,8 +125,16 @@ class SearchResult:
     text_weight: float | None = None
 
     def evidence(self) -> list[Evidence]:
-        """The hits as the evidence gate weighs them (harness/guardrails.py)."""
-        return [Evidence(hit.document_id, hit.content_hash, hit.similarity) for hit in self.hits]
+        """The hits as the evidence gate weighs them (harness/guardrails.py), each text keyed by
+        a hash of its content alone. content_hash covers the embedded text, heading included, so
+        a runbook copied under another title would count as a second source (S2-9c)."""
+        return [
+            Evidence(hit.document_id, _text_key(hit.content), hit.similarity) for hit in self.hits
+        ]
+
+
+def _text_key(content: str) -> str:
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 NOTHING = SearchResult(hits=())

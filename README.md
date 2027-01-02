@@ -62,7 +62,7 @@ The evidence gate refuses 23 of the 24 questions the runbooks do not answer, and
 - **Hybrid search started out worse than vector search alone.** The first evaluation found full-text matches pushing the right runbook down.
 - **Tuning only narrowed the gap.** Finding alert names and halving the text weight still left hybrid behind, entirely on questions that describe a symptom. What closed it was not searching those by text at all.
 - **The main question set flattered the search.** Forty held-out questions, over runbooks it never used, put Hit@8 at 0.700, not 0.950. Questions in a user's own words are the real weakness; a reranker is next.
-- **The documentation claimed more than the code.** It said a copied runbook counts once towards the evidence gate; under another title it counts twice. The fix is on the [roadmap](docs/superpowers/plans/2026-12-20-roadmap.md) (S2-9c).
+- **The documentation claimed more than the code.** It said text repeated across runbooks supports an answer once. Each copy was hashed with its heading, so 42 of the 45 texts the real runbooks repeat counted as separate sources, mostly sections shared by sibling alerts. Fixed in S2-9c.
 - **The hosted database had never been migrated.** The first [Data API boundary check](docs/adr/0003-supabase-postgres-dedicated-schema.md) on Supabase found a missing default privilege, before any data was there.
 
 ## How it stays safe

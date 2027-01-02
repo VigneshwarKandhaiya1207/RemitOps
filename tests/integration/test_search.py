@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remitops.core.db_bootstrap import APP_ROLE, MIGRATOR_ROLE, BootstrapSettings
 from remitops.core.settings import RetrievalSettings
-from remitops.harness.guardrails import Evidence
+from remitops.harness.guardrails import Evidence, evidence_gate
 from remitops.identity.principal import Principal
 from remitops.knowledge.embed import RegisteredModel, embed_source
 from remitops.knowledge.embeddings import EmbeddingError, EmbeddingProvider
@@ -62,6 +62,8 @@ READ = frozenset({"runbook.read"})
 QUESTIONS: list[dict[str, Any]] = yaml.safe_load(GOLDEN.read_text(encoding="utf-8"))["questions"]
 PAGE = "Who do I page if the owning team does not acknowledge?"  # answered in no-headings.md
 TARGET = "Prometheus says a scrape target is down and its metrics are missing"
+# A threshold both copies reach, so only the count of sources can refuse (S2-9c).
+RELEVANCE = {"text-embedding-3-small": 0.1}
 # Text only: the vector list off, and every question searched by text. Since S2-14e a question
 # that names nothing is not searched by text by default, so its weight is given here.
 TEXT_ONLY = {"weight_vector": 0.0, "weight_text_without_names": 0.5}
@@ -206,9 +208,66 @@ async def test_the_evidence_is_each_hit_s_document_text_and_similarity(
 ) -> None:
     result = await ask(app_engine, TARGET)
 
+    # Keyed by the runbook text alone, without the heading embedded with it (S2-9c).
     assert result.evidence() == [
-        Evidence(hit.document_id, hit.content_hash, hit.similarity) for hit in result.hits
+        Evidence(hit.document_id, sha256(hit.content), hit.similarity) for hit in result.hits
     ]
+
+
+async def test_a_runbook_copied_under_another_title_supports_an_answer_once(
+    admin: Conn, app_engine: AsyncEngine
+) -> None:
+    # As OpenShift publishes some of Prometheus Operator's runbooks: the same text under another
+    # alert's name. Its embedded text holds that name, so its embedded hash differs.
+    original = (await ask(app_engine, TARGET)).hits[0]
+    copy = admin.execute(
+        "INSERT INTO remitops.documents"
+        " (source_id, path, title, classification, owner_team, content_hash)"
+        " SELECT source_id, 'runbooks/target-unreachable.md', 'Target Unreachable',"
+        " classification, owner_team, content_hash FROM remitops.documents WHERE id = %s"
+        " RETURNING id",
+        (original.document_id,),
+    ).fetchone()
+    assert copy is not None
+    admin.execute(
+        "INSERT INTO remitops.document_acl (document_id, grantee_type, grantee)"
+        " SELECT %s, grantee_type, grantee FROM remitops.document_acl WHERE document_id = %s",
+        (copy[0], original.document_id),
+    )
+    chunk = admin.execute(
+        "INSERT INTO remitops.chunks"
+        " (document_id, ordinal, heading_path, heading_text, content, content_hash)"
+        " SELECT %s, 0, ARRAY['Target Unreachable'], 'Target Unreachable', content,"
+        " encode(sha256(('Target Unreachable' || content)::bytea), 'hex')"
+        " FROM remitops.chunks WHERE id = %s RETURNING id",
+        (copy[0], original.chunk_id),
+    ).fetchone()
+    assert chunk is not None
+    admin.execute(
+        "INSERT INTO remitops.embeddings_text_embedding_3_small (document_id, chunk_id, embedding)"
+        " SELECT %s, %s, embedding FROM remitops.embeddings_text_embedding_3_small"
+        " WHERE chunk_id = %s",
+        (copy[0], chunk[0], original.chunk_id),
+    )
+
+    result = await ask(app_engine, TARGET)
+
+    copies = {original.chunk_id, str(chunk[0])}
+    pairs = [
+        (hit, weighed)
+        for hit, weighed in zip(result.hits, result.evidence(), strict=True)
+        if hit.chunk_id in copies
+    ]
+    assert len(pairs) == 2
+    (first, first_evidence), (second, second_evidence) = pairs
+    assert first.document_id != second.document_id
+    assert first.content_hash != second.content_hash  # embedded under different titles
+    assert first_evidence.text_key == second_evidence.text_key
+    evidence = [first_evidence, second_evidence]
+    # Two documents, one text: not two sources.
+    verdict = evidence_gate(evidence, model=result.model, min_relevance=RELEVANCE, min_sources=2)
+    assert not verdict.passed
+    assert "1 supporting document" in verdict.detail
 
 
 async def test_the_question_is_embedded_once_as_a_query(app_engine: AsyncEngine) -> None:
