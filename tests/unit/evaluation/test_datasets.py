@@ -4,6 +4,9 @@ eval/datasets/retrieval.yaml holds questions over the real corpus, each naming i
 document and the anchors that answer it, and tagged by style: asked by the alert's or tool's name,
 or by the symptom someone sees. eval/datasets/abstention.yaml holds near-domain questions the
 corpus does not answer. Both are read as strictly as any other input.
+
+eval/datasets/retrieval-holdout.yaml (S2-14e) is held out: it only confirms a change chosen on
+retrieval.yaml, so it shares no question with it, and its runbook sources share no runbook.
 """
 
 from pathlib import Path
@@ -97,3 +100,42 @@ def test_no_question_is_in_both_sets() -> None:
     unanswerable = set(load_abstention_set(DATASETS / "abstention.yaml").no_source)
 
     assert not answerable & unanswerable
+
+
+# --- The held-out set (S2-14e) ------------------------------------------------------------------
+
+HOLDOUT = DATASETS / "retrieval-holdout.yaml"
+# Sources with one runbook per alert: the held-out set asks about runbooks the main set never uses.
+# kubernetes-debugging has few documents, so its held-out questions use other sections instead.
+RUNBOOK_SOURCES = {"prometheus-operator-runbooks", "openshift-runbooks"}
+
+
+def test_the_held_out_set_asks_mostly_by_symptom_over_every_real_source() -> None:
+    dataset = load_retrieval_set(HOLDOUT)
+
+    assert len(dataset.questions) == 40
+    assert {question.source for question in dataset.questions} == SOURCES
+    for source in SOURCES:
+        styles = [q.style for q in dataset.questions if q.source == source]
+        assert styles.count("symptom") == 10, source
+        assert "name" in styles, source
+
+
+def test_the_held_out_set_shares_no_question_with_the_other_sets() -> None:
+    held_out = {q.question for q in load_retrieval_set(HOLDOUT).questions}
+    main = {q.question for q in load_retrieval_set(DATASETS / "retrieval.yaml").questions}
+    unanswerable = set(load_abstention_set(DATASETS / "abstention.yaml").no_source)
+
+    assert not held_out & main
+    assert not held_out & unanswerable
+
+
+def test_the_held_out_set_asks_about_runbooks_the_main_set_never_uses() -> None:
+    def runbooks(path: Path) -> set[tuple[str, str]]:
+        return {
+            (q.source, q.path)
+            for q in load_retrieval_set(path).questions
+            if q.source in RUNBOOK_SOURCES
+        }
+
+    assert not runbooks(HOLDOUT) & runbooks(DATASETS / "retrieval.yaml")

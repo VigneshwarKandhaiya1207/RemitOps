@@ -467,16 +467,23 @@ def test_retrieval_weighs_the_text_list_half_by_default(env: pytest.MonkeyPatch)
     # hybrid MRR from 0.624 to 0.691 and Hit@1 from 0.483 to 0.567, lost no question asked by
     # name, and left abstention as it was (eval/reports/2027-01-02-full-text-weight-0.5.md).
     assert (retrieval.weight_vector, retrieval.weight_text) == (1.0, 0.5)
+    # A question that names nothing is not searched by text (S2-14e): on the main set, hybrid
+    # Hit@8 rose from 0.900 to 0.950, level with vector alone, MRR from 0.691 to 0.793, no
+    # question asked by name lost, abstention unchanged; 0.25 was worse on every measure
+    # (eval/reports/2027-01-02-without-names-0.md, -0.25.md).
+    assert retrieval.weight_text_without_names == 0.0
     assert retrieval.statement_timeout_ms == 3000
 
 
 def test_each_lists_weight_is_a_setting(env: pytest.MonkeyPatch) -> None:
     env.setenv("REMITOPS_RETRIEVAL__WEIGHT_VECTOR", "0.7")
     env.setenv("REMITOPS_RETRIEVAL__WEIGHT_TEXT", "0")
+    env.setenv("REMITOPS_RETRIEVAL__WEIGHT_TEXT_WITHOUT_NAMES", "0.25")
 
     retrieval = load().retrieval
 
     assert (retrieval.weight_vector, retrieval.weight_text) == (0.7, 0.0)
+    assert retrieval.weight_text_without_names == 0.25
 
 
 @pytest.mark.parametrize(
@@ -484,12 +491,24 @@ def test_each_lists_weight_is_a_setting(env: pytest.MonkeyPatch) -> None:
     [
         ({"WEIGHT_VECTOR": "0", "WEIGHT_TEXT": "0"}, "weight"),
         ({"WEIGHT_TEXT": "-1"}, "weight_text"),
+        ({"WEIGHT_TEXT_WITHOUT_NAMES": "-1"}, "weight_text_without_names"),
+        # A question without a name would search no list at all.
+        ({"WEIGHT_VECTOR": "0", "WEIGHT_TEXT_WITHOUT_NAMES": "0"}, "weight_text_without_names"),
         ({"TOP_K": "0"}, "top_k"),
         ({"TOP_K": "20", "K_CANDIDATES": "10"}, "k_candidates"),
         ({"RRF_K": "0"}, "rrf_k"),
         ({"STATEMENT_TIMEOUT_MS": "0"}, "statement_timeout_ms"),
     ],
-    ids=["no-list", "negative-weight", "no-results", "fewer-candidates", "rrf-k", "no-timeout"],
+    ids=[
+        "no-list",
+        "negative-weight",
+        "negative-weight-without-names",
+        "no-list-without-names",
+        "no-results",
+        "fewer-candidates",
+        "rrf-k",
+        "no-timeout",
+    ],
 )
 def test_retrieval_settings_that_cannot_rank_are_refused(
     env: pytest.MonkeyPatch, variables: dict[str, str], problem: str

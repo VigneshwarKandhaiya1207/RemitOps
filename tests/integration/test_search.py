@@ -62,6 +62,9 @@ READ = frozenset({"runbook.read"})
 QUESTIONS: list[dict[str, Any]] = yaml.safe_load(GOLDEN.read_text(encoding="utf-8"))["questions"]
 PAGE = "Who do I page if the owning team does not acknowledge?"  # answered in no-headings.md
 TARGET = "Prometheus says a scrape target is down and its metrics are missing"
+# Text only: the vector list off, and every question searched by text. Since S2-14e a question
+# that names nothing is not searched by text by default, so its weight is given here.
+TEXT_ONLY = {"weight_vector": 0.0, "weight_text_without_names": 0.5}
 
 
 def person(name: str, teams: set[str]) -> Principal:
@@ -176,7 +179,8 @@ async def test_the_chunk_that_answers_a_golden_question_ranks_where_it_must(
 async def test_a_hit_carries_its_runbook_its_place_and_how_it_ranked(
     app_engine: AsyncEngine,
 ) -> None:
-    result = await ask(app_engine, TARGET)
+    # TARGET names nothing: since S2-14e it is searched by text only with a weight for that.
+    result = await ask(app_engine, TARGET, weight_text_without_names=0.5)
 
     first = result.hits[0]
     assert (Path(first.path).name, first.ordinal, first.title) == (
@@ -301,7 +305,7 @@ async def test_with_the_vector_list_weighted_zero_no_question_is_sent(
 ) -> None:
     provider = RecordedProvider()
 
-    result = await ask(app_engine, TARGET, provider=provider, weight_vector=0.0)
+    result = await ask(app_engine, TARGET, provider=provider, **TEXT_ONLY)
 
     assert provider.sent == []
     assert result.hits and all(hit.vector_rank is None for hit in result.hits)
@@ -309,7 +313,8 @@ async def test_with_the_vector_list_weighted_zero_no_question_is_sent(
 
 
 async def test_with_the_text_list_weighted_zero_only_vectors_rank(app_engine: AsyncEngine) -> None:
-    result = await ask(app_engine, TARGET, weight_text=0.0)
+    # Both text weights (S2-14e): TARGET names nothing, so weight_text alone does not apply to it.
+    result = await ask(app_engine, TARGET, weight_text=0.0, weight_text_without_names=0.0)
 
     assert result.hits and all(hit.text_rank is None for hit in result.hits)
 
@@ -319,7 +324,7 @@ async def test_a_chunk_matches_by_text_on_any_of_the_questions_words(
 ) -> None:
     # "zzyzx" is in no runbook: requiring every word would find nothing. Text only, so no
     # question is embedded and the recording is not needed.
-    result = await ask(app_engine, "scrape target zzyzx", weight_vector=0.0)
+    result = await ask(app_engine, "scrape target zzyzx", **TEXT_ONLY)
 
     assert (Path(result.hits[0].path).name, result.hits[0].ordinal) == ("operator-runbook.md", 0)
 
@@ -327,7 +332,7 @@ async def test_a_chunk_matches_by_text_on_any_of_the_questions_words(
 async def test_a_question_of_stop_words_only_finds_nothing_by_text(
     app_engine: AsyncEngine,
 ) -> None:
-    result = await ask(app_engine, "what is it and how", weight_vector=0.0)
+    result = await ask(app_engine, "what is it and how", **TEXT_ONLY)
 
     assert result.hits == ()
 
@@ -341,7 +346,7 @@ async def test_a_name_asked_as_one_word_finds_a_runbook_that_writes_it_as_words(
 ) -> None:
     # No runbook holds "ScrapeTargetsUnreachable"; operator-runbook.md says "scrape targets have
     # been unreachable". Matched as one word only, the question found nothing.
-    result = await ask(app_engine, "What is ScrapeTargetsUnreachable?", weight_vector=0.0)
+    result = await ask(app_engine, "What is ScrapeTargetsUnreachable?", **TEXT_ONLY)
 
     assert result.hits
     assert Path(result.hits[0].path).name == "operator-runbook.md"
@@ -376,7 +381,7 @@ async def test_a_chunk_with_every_word_ranks_above_one_with_every_name_above_one
     query = text_query(question)
     assert query is not None
 
-    result = await ask(app_engine, question, weight_vector=0.0, top_k=20)
+    result = await ask(app_engine, question, top_k=20, **TEXT_ONLY)
 
     ranked = sorted(result.hits, key=lambda hit: hit.text_rank or 0)
     assert ranked and all(hit.text_rank is not None for hit in ranked)
@@ -390,8 +395,8 @@ async def test_a_name_never_reaches_a_runbook_the_user_cannot_read(
     # large-manifest.md is the payments team's. Its name, asked whole or in parts, finds it for
     # Vera and nothing of it for Sam.
     for question in ("What is ExampleWebRolloutStuck?", "example web rollout stuck"):
-        vera = await ask(app_engine, question, VERA, weight_vector=0.0)
-        sam = await ask(app_engine, question, SAM, weight_vector=0.0)
+        vera = await ask(app_engine, question, VERA, **TEXT_ONLY)
+        sam = await ask(app_engine, question, SAM, **TEXT_ONLY)
 
         assert files(vera)[0] == "large-manifest.md"
         assert set(files(sam)) <= set(STOREFRONT)
@@ -410,10 +415,56 @@ async def test_a_question_written_as_query_syntax_is_searched_as_words(
 ) -> None:
     before = admin.execute("SELECT count(*) FROM remitops.chunks").fetchone()
 
-    result = await ask(app_engine, question, weight_vector=0.0)
+    result = await ask(app_engine, question, **TEXT_ONLY)
 
     assert admin.execute("SELECT count(*) FROM remitops.chunks").fetchone() == before
     assert all(hit.text_rank is not None for hit in result.hits)
+
+
+# --- The text list's weight, chosen per question (S2-14e) ------------------------------------
+
+
+async def test_a_question_without_a_name_is_not_searched_by_text_at_weight_zero(
+    app_engine: AsyncEngine,
+) -> None:
+    result = await ask(app_engine, TARGET, weight_text_without_names=0.0)
+
+    assert result.hits and all(hit.text_rank is None for hit in result.hits)
+    assert result.text_candidates == 0
+    assert result.text_weight == 0.0
+
+
+async def test_a_question_with_a_name_is_still_searched_by_text(app_engine: AsyncEngine) -> None:
+    # Text only, so no question is embedded (no recorded question names anything). Both lists
+    # cannot be off for a question without a name, so that weight is 0.25 here: the name keeps
+    # the text list at weight_text, 0.5.
+    result = await ask(
+        app_engine,
+        "What is ScrapeTargetsUnreachable?",
+        weight_vector=0.0,
+        weight_text_without_names=0.25,
+    )
+
+    assert Path(result.hits[0].path).name == "operator-runbook.md"
+    assert result.text_weight == 0.5
+
+
+async def test_a_question_without_a_name_uses_its_own_weight_when_it_is_not_zero(
+    app_engine: AsyncEngine,
+) -> None:
+    result = await ask(app_engine, TARGET, weight_text_without_names=0.25)
+
+    assert result.text_weight == 0.25
+    assert any(hit.text_rank is not None for hit in result.hits)
+
+
+async def test_a_reader_never_sees_another_team_s_runbook_whatever_the_weights(
+    app_engine: AsyncEngine,
+) -> None:
+    for weight in (0.0, 0.25):
+        result = await ask(app_engine, PAGE, SAM, weight_text_without_names=weight)
+
+        assert set(files(result)) <= set(STOREFRONT)
 
 
 # --- What reaches the model ---------------------------------------------------------------------
@@ -499,7 +550,7 @@ async def test_the_provider_is_asked_for_the_registry_s_active_model(
 async def test_with_the_vector_list_off_no_provider_is_asked_for(app_engine: AsyncEngine) -> None:
     serving = Serving(RecordedProvider())
 
-    await ask(app_engine, TARGET, provider=serving, weight_vector=0.0)
+    await ask(app_engine, TARGET, provider=serving, **TEXT_ONLY)
 
     assert serving.asked == []
 

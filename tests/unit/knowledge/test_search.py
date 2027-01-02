@@ -12,7 +12,8 @@ import pytest
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.identity.principal import Principal
 from remitops.knowledge.embed import RegisteredModel
-from remitops.knowledge.search import SearchError, fuse, query_settings, search
+from remitops.knowledge.search import SearchError, fuse, query_settings, search, text_weight
+from remitops.knowledge.text_query import text_query
 from tests.unit.knowledge.fake_embedders import KEY
 
 RRF = {"rrf_k": 60, "weight_vector": 1.0, "weight_text": 1.0, "top_k": 10}
@@ -25,6 +26,33 @@ USER = Principal(
     teams=frozenset({"storefront"}),
     session_id="not-used",
 )
+
+
+# --- The text list's weight, chosen per question (S2-14e) ------------------------------------
+
+WEIGHTS = RetrievalSettings(weight_text=0.5, weight_text_without_names=0.25)
+
+
+def test_a_question_with_a_name_weighs_the_text_list_at_weight_text() -> None:
+    assert text_weight(text_query("What does KubePodCrashLooping mean?"), WEIGHTS) == 0.5
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "A node runs so many pods that it is getting slow",
+        "Pods asking for dedicated CPUs are rejected",  # a plural is not a name
+        "How do I check that kube-proxy is running?",  # hyphenated: not a name either
+    ],
+)
+def test_a_question_without_a_name_weighs_it_at_weight_text_without_names(question: str) -> None:
+    # On questions that describe a symptom, the text list found the answer a third of the time
+    # and pushed the nearest vectors' answer down (S2-14c).
+    assert text_weight(text_query(question), WEIGHTS) == 0.25
+
+
+def test_a_question_without_a_word_is_not_searched_by_text() -> None:
+    assert text_weight(text_query("?!"), WEIGHTS) == 0.0
 
 
 # --- Fusion -----------------------------------------------------------------------------------

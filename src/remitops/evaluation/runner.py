@@ -141,7 +141,7 @@ async def run_retrieval(
         )
         for question in dataset.questions
     ]
-    moded = _for_mode(settings, mode)
+    moded = settings_for(settings, mode)
     results: list[QuestionResult] = []
     for question, answers in zip(dataset.questions, relevant, strict=True):
         found = await searching(question.question, moded)
@@ -265,11 +265,16 @@ async def _chunks_of(
         return [ChunkText(chunk_id=row[0], content=row[1]) for row in rows]
 
 
-def _for_mode(settings: RetrievalSettings, mode: Mode) -> RetrievalSettings:
+def settings_for(settings: RetrievalSettings, mode: Mode) -> RetrievalSettings:
+    """The settings a mode searches with. Both text weights are set (S2-14e): vector only fuses
+    no text for any question, and text only searches every question by text. With one list, its
+    weight does not change the order, so text only weighs both kinds of question 1."""
     if mode == "vector":
-        return settings.model_copy(update={"weight_text": 0.0})
+        return settings.model_copy(update={"weight_text": 0.0, "weight_text_without_names": 0.0})
     if mode == "text":
-        return settings.model_copy(update={"weight_vector": 0.0})
+        return settings.model_copy(
+            update={"weight_vector": 0.0, "weight_text": 1.0, "weight_text_without_names": 1.0}
+        )
     return settings
 
 

@@ -7,7 +7,7 @@ A key holds everything a cached ranking depends on:
 - the corpus generation (migration 0015), read in the same transaction as the search, so any
   change to documents, access entries, chunks, the registry or vectors retires every older key;
 - the active model's registry ID;
-- a SHA-256 of the settings that rank (top_k, k_candidates, rrf_k, both weights) and of
+- a SHA-256 of the settings that rank (top_k, k_candidates, rrf_k, the three weights) and of
   RANKING_CODE, raised whenever the search's SQL or fuse() changes what a question ranks. The
   evidence gate's settings are left out: the gate is never cached, it weighs the hits on every
   request;
@@ -45,8 +45,9 @@ from remitops.knowledge.cache_metrics import Operation, count_unavailable
 
 FORMAT = 1  # the value's layout and the key's: raised when either changes
 # Raised whenever the search's SQL or fuse() ranks a question differently. 2: text matches are
-# ordered in tiers (S2-14c).
-RANKING_CODE = "2"
+# ordered in tiers (S2-14c). 3: plurals of capitals are not names, and the text list's weight is
+# chosen per question (S2-14e).
+RANKING_CODE = "3"
 TTL_SECONDS = 600
 TIMEOUT_SECONDS = 0.5  # for each GET or SET: a slow cache must not slow the search down
 
@@ -86,6 +87,7 @@ def key(
             "rrf_k": settings.rrf_k,
             "weight_vector": settings.weight_vector,
             "weight_text": settings.weight_text,
+            "weight_text_without_names": settings.weight_text_without_names,
         }
     )
     asker = _digest(

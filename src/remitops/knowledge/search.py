@@ -30,7 +30,8 @@ each row by the user's teams, roles and capabilities before the code sees it (S2
 Full text matches any of the question's terms (each stemmed, stop words dropped), a name as
 itself or as all its parts, and ranks the chunks matching every term first, then those matching
 every name, each tier by ts_rank_cd, headings weighing more than content (text_query.py, migration
-0009). A list weighted 0 is not
+0009). The text list weighs weight_text for a question that names something and
+weight_text_without_names for one that does not (S2-14e, text_weight()). A list weighted 0 is not
 searched: with the vector list off, no question is embedded at all.
 
 With a retrieval cache (S2-11, retrieval_cache.py), the first transaction also reads the corpus
@@ -54,7 +55,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
@@ -77,7 +78,7 @@ from remitops.knowledge.retrieval_cache import (
     key,
     normalized,
 )
-from remitops.knowledge.text_query import text_query
+from remitops.knowledge.text_query import TextQuery, text_query
 from remitops.knowledge.vector_tables import checked
 
 READ = "runbook.read"
@@ -119,6 +120,8 @@ class SearchResult:
     best_similarity: float | None = None
     vector_candidates: int = 0
     text_candidates: int = 0
+    # The text list's weight for this question (text_weight()); None: nothing was searched.
+    text_weight: float | None = None
 
     def evidence(self) -> list[Evidence]:
         """The hits as the evidence gate weighs them (harness/guardrails.py)."""
@@ -240,6 +243,14 @@ JOIN remitops.documents d ON d.id = c.document_id
 """
 
 
+def text_weight(query: TextQuery | None, settings: RetrievalSettings) -> float:
+    """The text list's weight for a question (S2-14e): weight_text if it names something,
+    weight_text_without_names if not, and 0 if it has no word to search by."""
+    if query is None:
+        return 0.0
+    return settings.weight_text if query.names else settings.weight_text_without_names
+
+
 def _text_parameters(words: str) -> dict[str, str]:
     """The three text queries, bound as parameters. A question without a word gets empty ones,
     which match nothing (its text list is not searched: text_limit is 0)."""
@@ -279,6 +290,7 @@ async def search(
         return NOTHING
     started = time.monotonic()
     words = normalized(redactor.redact(question).text)
+    weight = text_weight(text_query(words), settings)
 
     try:
         async with as_user(
@@ -307,7 +319,10 @@ async def search(
         count_lookup(lookup)
         part = lookup
         if cached is not None:
-            result = await _reload(engine, user, capabilities, settings, active, cached)
+            result = replace(
+                await _reload(engine, user, capabilities, settings, active, cached),
+                text_weight=weight,
+            )
             _log(user, result, part, started)
             return result
 
@@ -349,11 +364,7 @@ async def search(
                         "vector": vector,
                         "vector_limit": settings.k_candidates if vector is not None else 0,
                         **_text_parameters(words),
-                        "text_limit": (
-                            settings.k_candidates
-                            if settings.weight_text > 0 and text_query(words) is not None
-                            else 0
-                        ),
+                        "text_limit": settings.k_candidates if weight > 0 else 0,
                     },
                 )
             ).all()
@@ -369,7 +380,7 @@ async def search(
         text_ranked,
         rrf_k=settings.rrf_k,
         weight_vector=settings.weight_vector,
-        weight_text=settings.weight_text,
+        weight_text=weight,
         top_k=settings.top_k,
     )
     hits = tuple(_hit(by_id[chunk_id], score) for chunk_id, score in fused)
@@ -381,6 +392,7 @@ async def search(
         best_similarity=max(similarities) if similarities else None,
         vector_candidates=len(vector_ranked),
         text_candidates=len(text_ranked),
+        text_weight=weight,
     )
     if caching is not None and state is not None and part == "miss":
         # Under the generation read with the search: the key and the result are one snapshot.
@@ -490,6 +502,7 @@ def _log(user: Asker, result: SearchResult, part: str, started: float) -> None:
         cache=part,
         vector_candidates=result.vector_candidates,
         text_candidates=result.text_candidates,
+        text_weight=result.text_weight,
         hits=len(result.hits),
         milliseconds=round((time.monotonic() - started) * 1000),
     )

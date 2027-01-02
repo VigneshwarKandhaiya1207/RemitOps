@@ -195,6 +195,11 @@ class RetrievalSettings(_Group):
     # (eval/reports/2027-01-02-full-text-weight-0.5.md).
     weight_vector: float = Field(default=1.0, ge=0, le=10)
     weight_text: float = Field(default=0.5, ge=0, le=10)
+    # The text list's weight for a question that names nothing (S2-14e, text_query.py): 0, so
+    # such a question is not searched by text. On questions that describe a symptom its matches
+    # found the answer a third of the time and pushed the nearest vectors' answer down; at 0,
+    # hybrid matched vector alone (eval/reports/2027-01-02-without-names-0.md).
+    weight_text_without_names: float = Field(default=0.0, ge=0, le=10)
     statement_timeout_ms: int = Field(default=3000, ge=1, le=60_000)
 
     # The evidence gate (S2-9, GRD-3, harness/guardrails.py). The best hit's cosine similarity must
@@ -212,6 +217,11 @@ class RetrievalSettings(_Group):
     def _can_rank(self) -> Self:
         if self.weight_vector == 0 and self.weight_text == 0:
             raise ValueError("retrieval.weight_vector and weight_text cannot both be 0")
+        if self.weight_vector == 0 and self.weight_text_without_names == 0:
+            # A question that names nothing would search no list at all.
+            raise ValueError(
+                "retrieval.weight_vector and weight_text_without_names cannot both be 0"
+            )
         if self.k_candidates < self.top_k:
             raise ValueError("retrieval.k_candidates must be at least retrieval.top_k")
         if self.min_sources > self.top_k:

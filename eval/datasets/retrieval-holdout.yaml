@@ -1,0 +1,265 @@
+# The held-out retrieval set (S2-14e): questions over the real corpus, used only to confirm a
+# retrieval change chosen on retrieval.yaml, never to choose one. Read by
+# remitops.evaluation.datasets, in the same format as retrieval.yaml.
+#
+# Written before any S2-14e method was tried, from the runbooks, not from the questions
+# retrieval.yaml misses. Prometheus Operator and OpenShift questions ask about runbooks
+# retrieval.yaml never uses, each published by one source only, and every anchor is found in its
+# own document alone, so no other document answers them too. The Kubernetes source has few documents, so its questions ask about sections
+# retrieval.yaml does not anchor.
+description: >-
+  40 held-out questions over the three real sources (30 asked by symptom, 10 by name), used only
+  to confirm a change chosen on the main set. Each names the document that answers it and quotes
+  the answering sentences. Written by a model, reviewed by a person.
+questions:
+  # kubernetes-debugging: by symptom
+  - question: "Deleting a pod hangs and the pod never goes away"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-pods.md
+    anchors:
+      - "If a Pod is stuck in the `Terminating` state, it means that a deletion has been issued for the Pod, but the control plane is unable to delete the Pod object."
+    style: symptom
+  - question: "kubectl cannot talk to the cluster at all and the control plane endpoint does not respond"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/troubleshoot-kubectl.md
+    anchors:
+      - "If the API server or the load balancer that runs in front of your API servers is not reachable or not responding, you won't be able to interact with the cluster."
+    style: symptom
+  - question: "kubectl rejects my login token"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/troubleshoot-kubectl.md
+    anchors:
+      - "validate the Kubernetes authentication token and the authentication server address are configured properly."
+    style: symptom
+  - question: "kubectl fails with certificate errors when it connects to the cluster"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/troubleshoot-kubectl.md
+    anchors:
+      - "TLS problems may occur due to various reasons, such as certificate expiry or chain of trust validity."
+    style: symptom
+  - question: "One worker shows as not ready and the pods that ran on it are gone"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/_index.md
+    anchors:
+      - "the pods are no longer running (they are evicted after five minutes of NotReady status)."
+    style: symptom
+  - question: "The machine running the API server went down; do my running apps keep working?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/_index.md
+    anchors:
+      - "existing pods and services should continue to work normally unless they depend on the Kubernetes API"
+    style: symptom
+  - question: "The node agent keeps crashing on one machine; what happens to the pods there?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-cluster/_index.md
+    anchors:
+      - "crashing kubelet cannot start new pods on the node"
+    style: symptom
+  - question: "My service name resolves but connecting to its address gets nothing back"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "Assuming you have confirmed that DNS works, the next thing to test is whether your Service works by its IP address."
+    style: symptom
+  - question: "Traffic to my pods is being blocked by a rule inside the cluster"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "If you have deployed any Network Policy Ingress rules which may affect incoming traffic to `hostnames-*` Pods, these need to be reviewed."
+    style: symptom
+  - question: "Pods of my ordered, stateful workload have been in an unknown state for a long time"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-statefulset.md
+    anchors:
+      - "If you find that any Pods listed are in `Unknown` or `Terminating` state for an extended period of time"
+    style: symptom
+
+  # kubernetes-debugging: by name
+  - question: "How do I check that kube-proxy is running on a node?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-service.md
+    anchors:
+      - "Confirm that `kube-proxy` is running on your Nodes."
+    style: name
+  - question: "How do I debug a ReplicationController that does not create pods?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-pods.md
+    anchors:
+      - "Replication controllers are fairly straightforward. They can either create Pods or they can't."
+    style: name
+  - question: "How do I list the pods that belong to a StatefulSet?"
+    source: kubernetes-debugging
+    path: content/en/docs/tasks/debug/debug-application/debug-statefulset.md
+    anchors:
+      - "In order to list all the pods which belong to a StatefulSet"
+    style: name
+
+  # prometheus-operator-runbooks: by symptom
+  - question: "Metrics that our own scripts write on the nodes stopped showing up"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/node/NodeTextFileCollectorScrapeError.md
+    anchors:
+      - "Node Exporter text file collector failed to scrape."
+    style: symptom
+  - question: "New pods take a very long time to start on one node"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeletPodStartUpLatencyHigh.md
+    anchors:
+      - "Usually exhaused IOPS for node storage."
+    style: symptom
+  - question: "Our monitoring may soon stop sending notifications because too many are waiting to go out"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus/PrometheusNotificationQueueRunningFull.md
+    anchors:
+      - "Prometheus alert notification queue predicted to run full in less than 30m."
+    style: symptom
+  - question: "Nobody can deploy new applications into one namespace any more"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeQuotaFullyUsed.md
+    anchors:
+      - "Cluster reached allowed limits for given namespace."
+    style: symptom
+  - question: "Some scrape targets were silently dropped and their metrics are missing"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus/PrometheusTargetLimitHit.md
+    anchors:
+      - "Prometheus has dropped targets because some scrape configs have exceeded the targets limit."
+    style: symptom
+  - question: "A node keeps switching between ready and not ready"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeNodeReadinessFlapping.md
+    anchors:
+      - "The readiness status of node has changed few times in the last 15 minutes."
+    style: symptom
+  - question: "A node will soon be unusable because the credentials its agent uses to reach the control plane run out"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeletClientCertificateExpiration.md
+    anchors:
+      - "Client certificate for Kubelet on node expires soon or already expired."
+    style: symptom
+  - question: "Monitoring cannot reach any of the network proxies that implement services on the nodes"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeProxyDown.md
+    anchors:
+      - "alert is triggered when all Kubernetes Proxy instances have not been reachable by the monitoring system for more than 15 minutes."
+    style: symptom
+  - question: "Some nodes are missing the pod that should run on every node"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeDaemonSetNotScheduled.md
+    anchors:
+      - "A number of pods of daemonset are not scheduled."
+    style: symptom
+  - question: "Alerts reach the wrong receiver because our alert routers are not configured the same"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/alertmanager/AlertmanagerConfigInconsistent.md
+    anchors:
+      - "The configuration between instances inside a cluster is inconsistent."
+    style: symptom
+
+  # prometheus-operator-runbooks: by name
+  - question: "What happens when PrometheusBadConfig fires?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/prometheus/PrometheusBadConfig.md
+    anchors:
+      - "Configuration cannot be reloaded and prometheus operates with last known good configuration."
+    style: name
+  - question: "What does KubeCPUOvercommit mean for node failures?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeCPUOvercommit.md
+    anchors:
+      - "Cluster has overcommitted CPU resource requests for Pods and cannot tolerate node failure."
+    style: name
+  - question: "When does KubeVersionMismatch usually fire?"
+    source: prometheus-operator-runbooks
+    path: content/runbooks/kubernetes/KubeVersionMismatch.md
+    anchors:
+      - "Usually happens during kubernetes cluster upgrade process."
+    style: name
+
+  # openshift-runbooks: by symptom
+  - question: "A node went not ready and the health check of its node agent keeps failing"
+    source: openshift-runbooks
+    path: alerts/machine-config-operator/KubeletHealthState.md
+    anchors:
+      - "If the kubelet is not running or reachable on a node, the node will go into `NotReady` status and can become inoperable."
+    style: symptom
+  - question: "Memory use across all the control plane machines has stayed high for an hour"
+    source: openshift-runbooks
+    path: alerts/machine-config-operator/HighOverallControlPlaneMemory.md
+    anchors:
+      - "This alert becomes pending when the total memory in use across all control plane nodes is detected to be using higher than 60% of total available memory."
+    style: symptom
+  - question: "Many name lookups from our workloads fail because the names do not exist"
+    source: openshift-runbooks
+    path: alerts/network-observability-operator/DNSNxDomain.md
+    anchors:
+      - "NX_DOMAIN indicates that the queried domain name does not exist, potentially because of ambiguous DNS searches."
+    style: symptom
+  - question: "Many requests coming in through the router return server errors"
+    source: openshift-runbooks
+    path: alerts/network-observability-operator/Ingress5xxErrors.md
+    anchors:
+      - "detects a high percentage of 5xx HTTP response codes from HAProxy ingress traffic."
+    style: symptom
+  - question: "We can no longer see metrics from one of the log collector pods"
+    source: openshift-runbooks
+    path: alerts/cluster-logging-operator/CollectorNodeDown.md
+    anchors:
+      - "Prometheus is unable to scrape metrics from a log collector pod for more than 10 minutes."
+    style: symptom
+  - question: "A large share of traffic between workloads is being refused by network rules"
+    source: openshift-runbooks
+    path: alerts/network-observability-operator/NetpolDenied.md
+    anchors:
+      - "detects a high percentage of traffic being denied by Kubernetes NetworkPolicies."
+    style: symptom
+  - question: "Pods keep running an old image after an upgrade because new tags never arrive"
+    source: openshift-runbooks
+    path: alerts/cluster-openshift-apiserver-operator/ImageStreamImportFailed.md
+    anchors:
+      - "could continue running an older image even after a cluster upgrade"
+    style: symptom
+  - question: "One control plane machine has been near full CPU for over an hour and API calls are slow"
+    source: openshift-runbooks
+    path: alerts/cluster-kube-apiserver-operator/ExtremelyHighIndividualControlPlaneCPU.md
+    anchors:
+      - "Extreme CPU pressure can cause slow serialization and poor performance from the `kube-apiserver` and `etcd`."
+    style: symptom
+  - question: "Packets vanish inside the operating system's network stack on some nodes"
+    source: openshift-runbooks
+    path: alerts/network-observability-operator/PacketDropsByKernel.md
+    anchors:
+      - "These drops are detected via eBPF kfree_skb tracepoint which captures packets dropped in the kernel network stack."
+    style: symptom
+  - question: "Network configuration changes are not applied because the cluster network controllers have no leader"
+    source: openshift-runbooks
+    path: alerts/cluster-network-operator/NoOvnMasterLeader.md
+    anchors:
+      - "Networking configuration updates applied to the cluster will not be implemented while there is no OVN Kubernetes leader."
+    style: symptom
+
+  # openshift-runbooks: by name
+  - question: "What does PodDisruptionBudgetLimit mean?"
+    source: openshift-runbooks
+    path: alerts/cluster-kube-controller-manager-operator/PodDisruptionBudgetLimit.md
+    anchors:
+      - "The number of current healthy pods is less than the desired healthy pods."
+    style: name
+  - question: "How do I fix ImageRegistryStorageReadOnly?"
+    source: openshift-runbooks
+    path: alerts/cluster-image-registry-operator/ImageRegistryStorageReadOnly.md
+    anchors:
+      - "Ensure the PVC volume is not mounted to the image registry pod in `readOnly` mode."
+    style: name
+  - question: "What is the impact of GarbageCollectorSyncFailed?"
+    source: openshift-runbooks
+    path: alerts/cluster-kube-controller-manager-operator/GarbageCollectorSyncFailed.md
+    anchors:
+      - "Garbage collection and orphaning of objects stops working."
+    style: name
+  - question: "What happens to etcd when TNFNodeOffline fires?"
+    source: openshift-runbooks
+    path: alerts/cluster-etcd-operator/TNFNodeOffline.md
+    anchors:
+      - "In a two-node cluster, losing one node means etcd loses quorum (1 of 2 members)."
+    style: name
