@@ -18,7 +18,8 @@ It passes only when both hold:
 2. Support: at least min_sources distinct documents among the hits that reach the threshold
    themselves. A document counts once however many of its chunks are hits, and text found word
    for word in several documents (a runbook vendored into two repositories) counts once: a copy
-   corroborates nothing.
+   corroborates nothing. Text is compared by its key, a hash of the runbook text alone, so a copy
+   published under another title counts once too (S2-9c); a copy that differs by a word does not.
 
 It fails closed: with no hits, or no similarity to weigh (the vector list off), it fails.
 
@@ -46,7 +47,9 @@ class Evidence:
     """One hit as the gate weighs it."""
 
     document_id: str
-    content_hash: str  # of the text embedded for the chunk: identical text, identical hash
+    # A hash of the runbook text alone, without the heading embedded with it: identical text under
+    # any title, identical key (S2-9c). Never the text itself.
+    text_key: str
     similarity: float | None  # cosine similarity to the question; None: found by text only
 
 
@@ -90,7 +93,7 @@ def _distinct_documents(hits: Iterable[Evidence]) -> int:
     """
     credited: dict[str, str] = {}
     for hit in hits:
-        credited.setdefault(hit.content_hash, hit.document_id)
+        credited.setdefault(hit.text_key, hit.document_id)
     return len(set(credited.values()))
 
 

@@ -5,6 +5,7 @@ weight divided by rrf_k plus its rank there. The search itself, under row-level 
 tested against Postgres in tests/integration/test_search.py.
 """
 
+import hashlib
 from typing import Any
 
 import pytest
@@ -12,7 +13,15 @@ import pytest
 from remitops.core.settings import EmbeddingSettings, RetrievalSettings
 from remitops.identity.principal import Principal
 from remitops.knowledge.embed import RegisteredModel
-from remitops.knowledge.search import SearchError, fuse, query_settings, search, text_weight
+from remitops.knowledge.search import (
+    Hit,
+    SearchError,
+    SearchResult,
+    fuse,
+    query_settings,
+    search,
+    text_weight,
+)
 from remitops.knowledge.text_query import text_query
 from tests.unit.knowledge.fake_embedders import KEY
 
@@ -53,6 +62,63 @@ def test_a_question_without_a_name_weighs_it_at_weight_text_without_names(questi
 
 def test_a_question_without_a_word_is_not_searched_by_text() -> None:
     assert text_weight(text_query("?!"), WEIGHTS) == 0.0
+
+
+# --- What the evidence gate is given (S2-9c) ---------------------------------------------------
+
+RUNBOOK_TEXT = "Check the scrape target's endpoint and the network policy in front of it."
+
+
+def found(document: str, content: str, embedded_hash: str) -> Hit:
+    return Hit(
+        chunk_id=f"chunk-{document}",
+        document_id=document,
+        path=f"runbooks/{document}.md",
+        title=document,
+        ordinal=0,
+        heading_path=(document,),
+        content=content,
+        content_hash=embedded_hash,
+        score=0.5,
+        vector_rank=1,
+        text_rank=None,
+        similarity=0.6,
+    )
+
+
+def test_a_copy_under_another_title_gives_the_gate_the_same_text_key() -> None:
+    # The embedded text holds the heading, so the copy's embedded hash differs; its text does not.
+    result = SearchResult(
+        hits=(
+            found("original", RUNBOOK_TEXT, "embedded-with-title-a"),
+            found("copy", RUNBOOK_TEXT, "embedded-with-title-b"),
+        )
+    )
+
+    original, copy = result.evidence()
+
+    assert original.text_key == copy.text_key
+    assert (original.document_id, copy.document_id) == ("original", "copy")
+
+
+def test_different_text_gives_different_keys() -> None:
+    result = SearchResult(
+        hits=(
+            found("a", RUNBOOK_TEXT, "same-embedded-hash"),
+            found("b", RUNBOOK_TEXT + " Then restart it.", "same-embedded-hash"),
+        )
+    )
+
+    first, second = result.evidence()
+
+    assert first.text_key != second.text_key
+
+
+def test_the_text_key_is_a_hash_never_the_text() -> None:
+    [evidence] = SearchResult(hits=(found("a", RUNBOOK_TEXT, "h"),)).evidence()
+
+    assert evidence.text_key == hashlib.sha256(RUNBOOK_TEXT.encode()).hexdigest()
+    assert RUNBOOK_TEXT not in repr(evidence)
 
 
 # --- Fusion -----------------------------------------------------------------------------------
